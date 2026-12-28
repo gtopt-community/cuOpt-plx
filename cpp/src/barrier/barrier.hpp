@@ -6,6 +6,8 @@
 /* clang-format on */
 #pragma once
 
+#include <barrier/infeasibility_certificate.hpp>
+#include <barrier/stopping_criterion.hpp>
 #include <linear_algebra/dense_vector.hpp>
 
 #include <cuopt/mathematical_optimization/constants.h>
@@ -21,6 +23,7 @@
 #include <rmm/device_uvector.hpp>
 
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace cuopt::mathematical_optimization {
@@ -82,6 +85,10 @@ class barrier_solver_t {
   simplex::lp_status_t barrier_advanced_solve(f_t start_time,
                                               simplex::lp_solution_t<i_t, f_t>& solution,
                                               iteration_data_t<i_t, f_t>& data);
+  // barrier_advanced_solve, repeated without the ADAT diagonal shift after a numerical error
+  simplex::lp_status_t solve_with_shift_retry(f_t start_time,
+                                              simplex::lp_solution_t<i_t, f_t>& solution,
+                                              iteration_data_t<i_t, f_t>& data);
   void my_pop_range(bool debug) const;
   void create_Q(const simplex::lp_problem_t<i_t, f_t>& lp, csc_matrix_t<i_t, f_t>& Q);
   int initial_point(iteration_data_t<i_t, f_t>& data);
@@ -127,10 +134,15 @@ class barrier_solver_t {
                                    f_t& max_residual);
 
  private:
+  // Verifies the current dual iterate as a certificate of primal infeasibility (LP only).
+  // Checks the certificate of y; box_reach gets its B*
+  infeasibility_evidence_t primal_infeasibility_evidence(iteration_data_t<i_t, f_t>& data,
+                                                         f_t& box_reach);
   simplex::lp_status_t check_for_suboptimal_solution(iteration_data_t<i_t, f_t>& data,
                                                      f_t start_time,
                                                      i_t iter,
                                                      f_t& primal_objective,
+                                                     f_t dual_objective,
                                                      f_t& primal_residual_norm,
                                                      f_t& dual_residual_norm,
                                                      f_t& complementarity_residual_norm,
@@ -147,6 +159,14 @@ class barrier_solver_t {
   cuda::stream_ref stream_view_;
   device_csc_matrix_ptr_t<i_t, f_t> device_A_;
   device_csc_matrix_ptr_t<i_t, f_t> device_Q_;
+  // Set by barrier_advanced_solve
+  std::optional<stopping_criterion_t<f_t>> criterion_;
+  // Bounds implied by the rows, for the infeasibility certificate; computed at the first check
+  std::vector<f_t> implied_upper_;
+  bool implied_upper_ready_{false};
+  iterate_residuals_t<f_t> fallback_tolerances() const;
+  void report_stopping_criterion(const iterate_residuals_t<f_t>& residuals,
+                                 simplex::lp_solution_t<i_t, f_t>& solution) const;
 };
 
 }  // namespace cuopt::mathematical_optimization::barrier

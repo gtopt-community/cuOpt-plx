@@ -15,16 +15,24 @@
 #include <cuopt/mathematical_optimization/solve.hpp>
 #include <cuopt/mathematical_optimization/solve_remote.hpp>
 #include <utilities/logger.hpp>
+#include <utilities/stuck_gpu_guard.hpp>
 #include <utilities/timer.hpp>
 
 #include <raft/core/device_setter.hpp>
 #include <raft/core/handle.hpp>
 
 #include <rmm/mr/cuda_async_memory_resource.hpp>
+#include <rmm/mr/cuda_async_view_memory_resource.hpp>
+
+#include <cuda_runtime_api.h>
 
 #include <unistd.h>
 #include <argparse/argparse.hpp>
+#include <cmath>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -72,6 +80,56 @@ static char cuda_module_loading_env[] = "CUDA_MODULE_LOADING=EAGER";
  * @return std::shared_ptr<rmm::mr::cuda_async_memory_resource>
  */
 inline auto make_async() { return std::make_shared<rmm::mr::cuda_async_memory_resource>(); }
+
+/**
+ * @brief CUDA memory pool of the current device that never holds more than a given size
+ *
+ * For a GPU shared with other processes: an allocation that would pass the limit fails, and the
+ * solve with it, instead of taking the memory of the others. The CUDA context and the code it
+ * loads are outside the pool (a few hundred MB).
+ */
+class capped_pool_t {
+ public:
+  // Allocation unit of the memory pools of the driver
+  static constexpr std::size_t block_bytes = std::size_t{32} << 20;
+
+  capped_pool_t(int device, std::size_t max_bytes)
+  {
+    cudaMemPoolProps props{};
+    props.allocType     = cudaMemAllocationTypePinned;
+    props.handleTypes   = cudaMemHandleTypeNone;
+    props.location.type = cudaMemLocationTypeDevice;
+    props.location.id   = device;
+    // The driver rounds the size up to a whole number of blocks: round down first
+    props.maxSize = max_bytes / block_bytes * block_bytes;
+    // cuDSS and the Cholesky wrapper call cudaMallocAsync, which takes memory from the current
+    // pool of the device and not from the RMM resource. Both have to use this pool.
+    if (cudaMemPoolCreate(&pool_, &props) != cudaSuccess ||
+        cudaDeviceSetMemPool(device, pool_) != cudaSuccess) {
+      throw std::runtime_error("cannot create a GPU memory pool with a size limit");
+    }
+    // keep freed memory in the pool, as cuda_async_memory_resource does
+    auto threshold = std::numeric_limits<unsigned long long>::max();
+    cudaMemPoolSetAttribute(pool_, cudaMemPoolAttrReleaseThreshold, &threshold);
+    resource_.emplace(pool_);
+  }
+  capped_pool_t(const capped_pool_t&)            = delete;
+  capped_pool_t& operator=(const capped_pool_t&) = delete;
+
+  rmm::mr::cuda_async_view_memory_resource& resource() { return *resource_; }
+
+  std::size_t peak_bytes() const
+  {
+    unsigned long long peak = 0;
+    cudaMemPoolGetAttribute(pool_, cudaMemPoolAttrReservedMemHigh, &peak);
+    return peak;
+  }
+
+ private:
+  // Not destroyed: objects of the solve may free memory until the process ends
+  cudaMemPool_t pool_{};
+  std::optional<rmm::mr::cuda_async_view_memory_resource> resource_;
+};
 
 /**
  * @brief Handle logger when error happens before logger is initialized
@@ -148,6 +206,14 @@ int run_single_file(const std::string& file_path,
   } else {
     problem_interface =
       std::make_unique<cuopt::mathematical_optimization::cpu_optimization_problem_t<int, double>>();
+  }
+
+  // The rest is only the solve: if a kernel hangs, end the process and not wait for ever
+  std::optional<cuopt::stuck_gpu_guard_t> gpu_guard;
+  if (handle_ptr != nullptr) {
+    gpu_guard.emplace(settings.get_parameter<double>(CUOPT_TIME_LIMIT),
+                      cuopt::stuck_gpu_guard_t::grace_from_environment().value_or(
+                        cuopt::stuck_gpu_guard_t::default_grace));
   }
 
   // Multi-GPU PDLP is used for large problems that don't fit on a single GPU.
@@ -357,6 +423,25 @@ int main(int argc, char* argv[])
     .default_value(false)
     .implicit_value(true);
 
+  program.add_argument("--gpu-memory-limit")
+    .help(
+      "largest amount of GPU memory, in GB (1e9 bytes) per device, that the memory pool of the "
+      "solver may hold, factorization included; rounded down to a multiple of 32 MiB. The solve "
+      "fails if it needs more. For a GPU shared with other processes. The CUDA context is not "
+      "included. 0: no limit")
+    .default_value(0.0)
+    .action([](const std::string& value) {
+      try {
+        std::size_t end     = 0;
+        const double number = std::stod(value, &end);
+        if (end == value.size()) { return number; }
+      } catch (const std::exception&) {
+        // not a number, or out of range: the message below
+      }
+      throw std::runtime_error("Invalid value for --gpu-memory-limit: \"" + value +
+                               "\" is not a number");
+    });
+
   program.add_argument("--params-file")
     .help("path to parameter config file (key = value format, supports all parameters)")
     .default_value(std::string(""));
@@ -441,7 +526,7 @@ int main(int argc, char* argv[])
   // Parse arguments
   try {
     program.parse_args(argc, argv);
-  } catch (const std::runtime_error& err) {
+  } catch (const std::exception& err) {
     std::cerr << err.what() << std::endl;
     std::cerr << program;
     return 1;
@@ -470,6 +555,14 @@ int main(int argc, char* argv[])
   const auto solve_relaxation      = program.get<bool>("--relaxation");
   const auto params_file           = program.get<std::string>("--params-file");
   const auto mps_reader_arg        = program.get<std::string>("--mps-reader");
+
+  const double gpu_memory_limit = program.get<double>("--gpu-memory-limit");
+  if (!std::isfinite(gpu_memory_limit) || gpu_memory_limit < 0 ||
+      (gpu_memory_limit > 0 && gpu_memory_limit * 1e9 < capped_pool_t::block_bytes)) {
+    std::cerr << "Invalid value for --gpu-memory-limit: must be 0 (no limit) or at least "
+              << capped_pool_t::block_bytes / 1e9 << " GB" << std::endl;
+    return 1;
+  }
 
   auto mps_reader = cuopt::mathematical_optimization::io::mps_reader_type_t::default_reader;
   if (mps_reader_arg == "experimental-fast") {
@@ -510,6 +603,7 @@ int main(int argc, char* argv[])
   // Only initialize CUDA resources if using GPU memory backend (not remote execution)
   auto memory_backend = cuopt::mathematical_optimization::get_memory_backend_type();
   std::vector<rmm::mr::cuda_async_memory_resource> memory_resources;
+  static std::vector<std::unique_ptr<capped_pool_t>> capped_pools;
 
   if (memory_backend == cuopt::mathematical_optimization::memory_backend_t::GPU) {
     int device_count   = raft::device_setter::get_device_count();
@@ -528,10 +622,28 @@ int main(int argc, char* argv[])
     memory_resources.reserve(requested_gpus);
     for (int i = 0; i < requested_gpus; ++i) {
       raft::device_setter guard(i);
+      if (gpu_memory_limit > 0) {
+        try {
+          capped_pools.push_back(
+            std::make_unique<capped_pool_t>(i, static_cast<std::size_t>(gpu_memory_limit * 1e9)));
+        } catch (const std::exception& e) {
+          auto log = dummy_logger(settings);
+          CUOPT_LOG_ERROR("Error: %s", e.what());
+          return -1;
+        }
+        rmm::mr::set_per_device_resource(rmm::cuda_device_id{i}, capped_pools.back()->resource());
+        continue;
+      }
       memory_resources.emplace_back();
       rmm::mr::set_per_device_resource(rmm::cuda_device_id{i}, memory_resources.back());
     }
   }
 
-  return run_single_file(file_name, initial_solution_file, solve_relaxation, mps_reader, settings);
+  const int status =
+    run_single_file(file_name, initial_solution_file, solve_relaxation, mps_reader, settings);
+  for (const auto& pool : capped_pools) {
+    std::cout << "GPU memory pool: peak " << pool->peak_bytes() / 1e9 << " GB, limit "
+              << gpu_memory_limit << " GB" << std::endl;
+  }
+  return status;
 }

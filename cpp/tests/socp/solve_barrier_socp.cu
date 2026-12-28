@@ -1089,6 +1089,68 @@ TEST(barrier, qp_with_soc_block)
   EXPECT_NEAR(std::abs(solution.x[3]), 0.0, 1e-4);
 }
 
+// min 100 x^2 + x t + 1.5 t^2 + u^2 + 0.5 v^2 - x + 0.5 t - 4 u - 3 v
+// subject to x + t >= 2, u - v <= 1, 1.5 <= x <= 10 and (t, u, v) in Q^3
+// Presolve moves the lower bound of x to 0, which moves a part of the product x t into the cost of
+// the cone column t. As a row, the same bound is not moved, so both forms must agree.
+TEST(barrier, lower_bound_of_a_column_that_multiplies_a_cone_column)
+{
+  raft::handle_t handle{};
+  init_handler(&handle);
+  std::vector<lp_solution_t<int, double>> solutions;
+  for (const bool bound_as_row : {false, true}) {
+    const int m = bound_as_row ? 3 : 2;
+    const int n = 4;
+    user_problem_t<int, double> user_problem(&handle);
+    user_problem.num_rows  = m;
+    user_problem.num_cols  = n;
+    user_problem.objective = {-1.0, 0.5, -4.0, -3.0};
+    const std::vector<int> rows =
+      bound_as_row ? std::vector<int>{0, 2, 0, 1, 1} : std::vector<int>{0, 0, 1, 1};
+    const std::vector<double> values =
+      bound_as_row ? std::vector<double>{1, 1, 1, 1, -1} : std::vector<double>{1, 1, 1, -1};
+    const int nz          = values.size();
+    user_problem.A.m      = m;
+    user_problem.A.n      = n;
+    user_problem.A.nz_max = nz;
+    user_problem.A.reallocate(nz);
+    user_problem.A.col_start =
+      bound_as_row ? std::vector<int>{0, 2, 3, 4, 5} : std::vector<int>{0, 1, 2, 3, 4};
+    for (int p = 0; p < nz; ++p) {
+      user_problem.A.i[p] = rows[p];
+      user_problem.A.x[p] = values[p];
+    }
+    user_problem.rhs       = {2.0, 1.0};
+    user_problem.row_sense = {'G', 'L'};
+    if (bound_as_row) {
+      user_problem.rhs.push_back(1.5);
+      user_problem.row_sense.push_back('G');
+    }
+    user_problem.lower                  = {bound_as_row ? 0.0 : 1.5, 0.0, 0.0, 0.0};
+    user_problem.upper                  = {10.0, inf, inf, inf};
+    user_problem.Q_offsets              = {0, 2, 4, 5, 6};
+    user_problem.Q_indices              = {0, 1, 0, 1, 2, 3};
+    user_problem.Q_values               = {200.0, 1.0, 1.0, 3.0, 2.0, 1.0};
+    user_problem.num_range_rows         = 0;
+    user_problem.problem_name           = "lower_bound_and_cone";
+    user_problem.cone_var_start         = 1;
+    user_problem.second_order_cone_dims = {3};
+    user_problem.var_types.assign(n, variable_type_t::CONTINUOUS);
+
+    simplex_solver_settings_t<int, double> settings;
+    settings.barrier          = true;
+    settings.barrier_presolve = true;
+    settings.dualize          = 0;
+    auto& solution            = solutions.emplace_back(m, n);
+    EXPECT_EQ(solve_linear_program_with_barrier(user_problem, settings, solution),
+              lp_status_t::OPTIMAL);
+  }
+  EXPECT_NEAR(solutions[0].objective, solutions[1].objective, 1e-4);
+  for (int j = 0; j < 4; ++j) {
+    EXPECT_NEAR(solutions[0].x[j], solutions[1].x[j], 1e-4) << j;
+  }
+}
+
 TEST(barrier, sparse_soc_expansion_solves_large_single_cone)
 {
   // minimize x_0

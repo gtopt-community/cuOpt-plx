@@ -140,6 +140,7 @@ std::string mip_solution_t<i_t, f_t>::get_termination_status_string(
     case mip_termination_status_t::TimeLimit: return "TimeLimit";
     case mip_termination_status_t::WorkLimit: return "WorkLimit";
     case mip_termination_status_t::Unbounded: return "Unbounded";
+    case mip_termination_status_t::NumericalError: return "NumericalError";
     case mip_termination_status_t::UnboundedOrInfeasible:
       return "UnboundedOrInfeasible";
       // Do not implement default case to trigger compile time error if new enum is added
@@ -264,6 +265,10 @@ void mip_solution_t<i_t, f_t>::log_detailed_summary() const
       break;
 
     case mip_termination_status_t::Unbounded: CUOPT_LOG_INFO("The problem is unbounded.\n"); break;
+
+    case mip_termination_status_t::NumericalError:
+      CUOPT_LOG_INFO("The solver ended with a numerical error.\n");
+      break;
 
     case mip_termination_status_t::UnboundedOrInfeasible:
       CUOPT_LOG_INFO("The problem is unbounded or infeasible.\n");

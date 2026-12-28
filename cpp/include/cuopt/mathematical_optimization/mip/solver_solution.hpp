@@ -31,6 +31,7 @@ enum class mip_termination_status_t : int8_t {
   FeasibleFound         = CUOPT_TERMINATION_STATUS_FEASIBLE_FOUND,
   Infeasible            = CUOPT_TERMINATION_STATUS_INFEASIBLE,
   Unbounded             = CUOPT_TERMINATION_STATUS_UNBOUNDED,
+  NumericalError        = CUOPT_TERMINATION_STATUS_NUMERICAL_ERROR,
   TimeLimit             = CUOPT_TERMINATION_STATUS_TIME_LIMIT,
   WorkLimit             = CUOPT_TERMINATION_STATUS_WORK_LIMIT,
   UnboundedOrInfeasible = CUOPT_TERMINATION_STATUS_UNBOUNDED_OR_INFEASIBLE,

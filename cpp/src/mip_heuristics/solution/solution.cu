@@ -74,6 +74,7 @@ solution_t<i_t, f_t>::solution_t(const solution_t<i_t, f_t>& other)
     h_infeasibility_cost(other.h_infeasibility_cost),
     is_feasible(other.is_feasible),
     is_problem_fully_reduced(other.is_problem_fully_reduced),
+    is_relaxation_unbounded(other.is_relaxation_unbounded),
     is_scaled_(other.is_scaled_),
     post_process_completed(other.post_process_completed),
     lp_state(other.lp_state)
@@ -103,6 +104,7 @@ void solution_t<i_t, f_t>::copy_from(const solution_t<i_t, f_t>& other_sol)
              handle_ptr->get_stream());
   is_feasible              = other_sol.is_feasible;
   is_problem_fully_reduced = other_sol.is_problem_fully_reduced;
+  is_relaxation_unbounded  = other_sol.is_relaxation_unbounded;
   is_scaled_               = other_sol.is_scaled_;
   post_process_completed   = other_sol.post_process_completed;
   expand_device_copy(
@@ -201,6 +203,12 @@ template <typename i_t, typename f_t>
 void solution_t<i_t, f_t>::set_problem_fully_reduced()
 {
   is_problem_fully_reduced = true;
+}
+
+template <typename i_t, typename f_t>
+void solution_t<i_t, f_t>::set_relaxation_unbounded()
+{
+  is_relaxation_unbounded = true;
 }
 
 template <typename i_t, typename f_t>
@@ -619,11 +627,16 @@ cuopt::mathematical_optimization::mip_solution_t<i_t, f_t> solution_t<i_t, f_t>:
     f_t max_int_violation            = compute_max_int_violation();
     f_t max_variable_bound_violation = compute_max_variable_violation();
     handle_ptr->sync_stream();
-    const bool not_optimal = rel_mip_gap > problem_ptr->tolerances.relative_mip_gap &&
-                             abs_mip_gap > problem_ptr->tolerances.absolute_mip_gap;
+    // Written so that a gap that is NaN is not optimal
+    const bool optimal = rel_mip_gap <= problem_ptr->tolerances.relative_mip_gap ||
+                         abs_mip_gap <= problem_ptr->tolerances.absolute_mip_gap;
     auto term_reason =
-      not_optimal ? mip_termination_status_t::FeasibleFound : mip_termination_status_t::Optimal;
+      optimal ? mip_termination_status_t::Optimal : mip_termination_status_t::FeasibleFound;
     if (is_problem_fully_reduced) { term_reason = mip_termination_status_t::Optimal; }
+    if (is_relaxation_unbounded) {
+      term_reason = mip_termination_status_t::Unbounded;
+      rel_mip_gap = std::numeric_limits<f_t>::infinity();
+    }
     auto sol =
       cuopt::mathematical_optimization::mip_solution_t<i_t, f_t>(std::move(assignment),
                                                                  problem_ptr->var_names,
@@ -638,8 +651,9 @@ cuopt::mathematical_optimization::mip_solution_t<i_t, f_t> solution_t<i_t, f_t>:
     return sol;
   } else {
     return cuopt::mathematical_optimization::mip_solution_t<i_t, f_t>{
-      is_problem_fully_reduced ? mip_termination_status_t::Infeasible
-                               : mip_termination_status_t::TimeLimit,
+      is_relaxation_unbounded    ? mip_termination_status_t::UnboundedOrInfeasible
+      : is_problem_fully_reduced ? mip_termination_status_t::Infeasible
+                                 : mip_termination_status_t::TimeLimit,
       stats,
       handle_ptr->get_stream()};
   }

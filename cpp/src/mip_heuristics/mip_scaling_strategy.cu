@@ -404,7 +404,8 @@ mip_scaling_strategy_t<i_t, f_t>::mip_scaling_strategy_t(
   typename mip_scaling_strategy_t<i_t, f_t>::optimization_problem_type_t& op_problem_scaled)
   : handle_ptr_(op_problem_scaled.get_handle_ptr()),
     stream_view_(handle_ptr_->get_stream()),
-    op_problem_scaled_(op_problem_scaled)
+    op_problem_scaled_(op_problem_scaled),
+    row_scale_(0, stream_view_)
 {
 }
 
@@ -867,6 +868,8 @@ void mip_scaling_strategy_t<i_t, f_t>::scale_problem(bool do_objective_scaling)
         post_ratio);
     }
   }
+
+  row_scale_ = std::move(cumulative_scaling);
 
   CUOPT_LOG_INFO("MIP row scaling completed");
 }

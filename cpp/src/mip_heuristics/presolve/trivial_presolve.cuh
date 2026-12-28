@@ -21,6 +21,7 @@
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/iterator/transform_output_iterator.h>
 #include <thrust/iterator/zip_iterator.h>
+#include <thrust/logical.h>
 #include <thrust/partition.h>
 #include <thrust/scatter.h>
 #include <thrust/sequence.h>
@@ -201,6 +202,11 @@ void update_from_csr(problem_t<i_t, f_t>& pb, bool remap_cache_ids)
     RAFT_CHECK_CUDA(handle_ptr->get_stream().get());
   }
 
+  // Activity of the fixed variables
+  rmm::device_uvector<f_t> fixed_activity(pb.n_constraints, handle_ptr->get_stream());
+  thrust::uninitialized_fill(
+    handle_ptr->get_thrust_policy(), fixed_activity.begin(), fixed_activity.end(), f_t{0});
+
   if (nnz_edge_count != static_cast<i_t>(pb.coefficients.size())) {
     //   Calculate updates to constraint bounds affected by fixed variables
     rmm::device_uvector<i_t> unused_coo_cnst(cnst.size() - nnz_edge_count,
@@ -223,6 +229,11 @@ void update_from_csr(problem_t<i_t, f_t>& pb, bool remap_cache_ids)
     auto unused_coo_cnst_count = iter.first - unused_coo_cnst.begin();
     unused_coo_cnst.resize(unused_coo_cnst_count, handle_ptr->get_stream());
     unused_coo_cnst_bound_updates.resize(unused_coo_cnst_count, handle_ptr->get_stream());
+    thrust::scatter(handle_ptr->get_thrust_policy(),
+                    unused_coo_cnst_bound_updates.begin(),
+                    unused_coo_cnst_bound_updates.end(),
+                    unused_coo_cnst.begin(),
+                    fixed_activity.begin());
 
     //  update constraint bounds using fixed variables
     thrust::for_each(handle_ptr->get_thrust_policy(),
@@ -233,6 +244,22 @@ void update_from_csr(problem_t<i_t, f_t>& pb, bool remap_cache_ids)
                                                           make_span(pb.constraint_lower_bounds),
                                                           make_span(pb.constraint_upper_bounds)});
     RAFT_CHECK_CUDA(handle_ptr->get_stream().get());
+  }
+
+  // A row that keeps no variable is removed: it has to hold as it is
+  const bool removed_violated_row =
+    thrust::any_of(handle_ptr->get_thrust_policy(),
+                   thrust::counting_iterator<i_t>(0),
+                   thrust::counting_iterator<i_t>(pb.n_constraints),
+                   removed_row_is_violated_t<i_t, f_t>{make_span(cnst_map),
+                                                       make_span(fixed_activity),
+                                                       make_span(pb.constraint_lower_bounds),
+                                                       make_span(pb.constraint_upper_bounds),
+                                                       pb.tolerances.absolute_tolerance,
+                                                       pb.tolerances.relative_tolerance});
+  if (removed_violated_row) {
+    CUOPT_LOG_INFO("A row of fixed variables does not hold: the problem is infeasible");
+    pb.presolve_data.removed_violated_row = true;
   }
 
   //  update objective_offset

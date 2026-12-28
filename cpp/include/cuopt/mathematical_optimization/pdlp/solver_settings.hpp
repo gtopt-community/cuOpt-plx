@@ -308,6 +308,25 @@ class pdlp_solver_settings_t {
   i_t initial_perturbation{-1};
   i_t remove_perturbation{-1};
   i_t primal_pricing{1};
+  // Simplex basis factorisation: 0 cuOpt's own LU (default), 1 gtlu
+  // (needs a CUOPT_GTLU_FACTOR=ON build; CUOPT_SIMPLEX_FACTOR_BACKEND=gtlu|native overrides)
+  i_t simplex_factor_backend{0};
+  // gtlu relative roundoff floor c of the solves (c*eps*max|x|); < 0 keeps gtlu's default
+  // (CUOPT_GTLU_ROUNDOFF_DROP overrides)
+  f_t simplex_gtlu_roundoff_drop{-1.0};
+  i_t crossover_cleanup{1};
+  // Crossover backend: 0 native cuOpt (default), 1 HiGHS/IPX via highs_xover_*
+  // C ABI (dlopen/dlsym; falls back to native when unavailable), 2 off
+  // (diagnostic: return the interior point). CUOPT_CROSSOVER_BACKEND overrides.
+  i_t crossover_backend{0};
+  // Clean-up of a non-optimal HiGHS crossover basis: 0 none, 1 (default) HiGHS
+  // primal simplex from the crossover basis (highs_xover ABI revision 2), 2
+  // cuOpt primal simplex. CUOPT_CROSSOVER_HIGHS_CLEANUP overrides.
+  i_t crossover_highs_cleanup{1};
+  // Absolute path of the libhighs of crossover_backend = 1. Empty: the path cuOpt was built with
+  // (CMake CUOPT_HIGHS_LIBRARY), if any. No other place is searched.
+  std::string crossover_highs_library{};
+  bool dual_simplex_scale_rows{true};
   barrier_dual_initial_point_t barrier_dual_initial_point{barrier_dual_initial_point_t::Automatic};
   i_t postsolve_info{-1};
   i_t barrier_presolve_bound_free_variables{-1};  // -1 automatic, 0 disabled, 1 enabled
@@ -318,20 +337,36 @@ class pdlp_solver_settings_t {
   // nnz(A)+nnz(Q) at or above which the barrier path runs Ruiz equilibration on GPU instead
   // of CPU. Below it the upload costs more than the scaling saves.
   i_t gpu_ruiz_nnz_threshold{500000};
+  // Take variables with equal bounds out before the barrier (LPs only)
+  bool barrier_remove_fixed_variables{true};
+  // Relative size of the proximal term that bounds D in A*D*A^T (LPs only); 0 turns it off
+  f_t barrier_primal_proximal{1e-10};
   // Margin used to push the barrier method's initial iterate into the interior of the
   // nonnegative orthant / SOC (values are shifted to be at least this far from the boundary).
   f_t barrier_initial_point_safeguard{10.0};
   bool eliminate_dense_columns{true};
   pdlp_precision_t pdlp_precision{pdlp_precision_t::DefaultPrecision};
   bool barrier_iterative_refinement{true};
+  // Barrier (LP only): stop with PrimalInfeasible when the dual iterate is a verified
+  // certificate of infeasibility.
+  bool barrier_infeasibility_detection{true};
   i_t barrier_adaptive_regularization{-1};  // -1 automatic, 0 disabled, 1 enabled
   // Initial regularization for the barrier method's augmented KKT system, applied to the first
   // factorization only (adaptive regularization, if enabled, still scales it up/down on later
   // iterations). -1 automatic (uses the built-in heuristic), else the literal starting value.
   f_t barrier_primal_regularization{-1.0};
   f_t barrier_dual_regularization{-1.0};
+  // Relative shift of the diagonal of the factorized A D A' (normal equations): -1 automatic
+  // (a multiple of the unit roundoff), 0 off. The iterative refinement solves the exact system.
+  f_t barrier_adat_diagonal_shift{-1.0};
   i_t barrier_soc_threshold{100};
   f_t barrier_step_scale{0.9};
+  // Precision at which the barrier stops, on its relative residuals. The tolerances above only
+  // apply to its fallback, when this precision cannot be reached.
+  f_t barrier_feasibility_tolerance{1e-8};  // primal and dual
+  f_t barrier_complementarity_tolerance{1e-8};
+  // 0 automatic: 1e-6 with a quadratic objective or cones, not checked in a linear program
+  f_t barrier_objective_gap_tolerance{0.0};
   bool save_best_primal_so_far{false};
   /**
    * @brief Stop the solver as soon as a primal feasible iterate is encountered.
@@ -370,6 +405,9 @@ class pdlp_solver_settings_t {
   bool inside_mip{false};
   // For concurrent termination
   std::atomic<int>* concurrent_halt{nullptr};
+  // User interrupt flag (cuOptSetInterruptFlag): non-owning, read only, polled by barrier and
+  // crossover; a non-zero value stops the solve with status Interrupted. nullptr: no flag.
+  const int* user_interrupt{nullptr};
   // Shared strong branching solved flags for cooperative DS + PDLP
   cuda::std::span<std::atomic<int>> shared_sb_solved;
   static constexpr f_t minimal_absolute_tolerance = 1.0e-12;

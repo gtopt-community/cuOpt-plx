@@ -84,7 +84,7 @@ cache:
       - librmm =${{ minor_version }}
       - rapids-logger =0.3
       - cuda-nvtx-dev
-      - libcudss-dev >=0.7,<0.8
+      - libcudss-dev >=1.0,<1.1
       - libcusparse-dev
       - libnvjitlink-dev
       - libboost-devel
@@ -212,7 +212,7 @@ outputs:
         - rapids-logger =0.3
         - librmm =${{ minor_version }}
         - libcublas
-        - libcudss-dev >=0.7,<0.8
+        - libcudss-dev >=1.0,<1.1
         - libcusparse-dev
         - libnvjitlink-dev
         - nccl >=2.19
@@ -225,7 +225,7 @@ outputs:
         - libraft-headers =${{ minor_version }}
         - cuda-nvrtc
         - libcublas
-        - libcudss >=0.7,<0.8
+        - libcudss >=1.0,<1.1
         - libcusparse
         - libgomp >=9
         - nccl >=2.19
@@ -454,7 +454,7 @@ outputs:
         - ${{ pin_subpackage("libcuopt-routing", exact=True) }}
         - libboost-devel
         - libcublas
-        - libcudss-dev >=0.7,<0.8
+        - libcudss-dev >=1.0,<1.1
         - libcusparse-dev
         - nccl >=2.19
         - openssl

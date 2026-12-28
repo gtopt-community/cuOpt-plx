@@ -37,7 +37,8 @@ enum class pdlp_termination_status_t : int8_t {
   TimeLimit             = CUOPT_TERMINATION_STATUS_TIME_LIMIT,
   PrimalFeasible        = CUOPT_TERMINATION_STATUS_PRIMAL_FEASIBLE,
   ConcurrentLimit       = CUOPT_TERMINATION_STATUS_CONCURRENT_LIMIT,
-  UnboundedOrInfeasible = CUOPT_TERMINATION_STATUS_UNBOUNDED_OR_INFEASIBLE
+  UnboundedOrInfeasible = CUOPT_TERMINATION_STATUS_UNBOUNDED_OR_INFEASIBLE,
+  Interrupted           = CUOPT_TERMINATION_STATUS_INTERRUPTED
 };
 
 /**
@@ -94,6 +95,14 @@ class optimization_problem_solution_t : public base_solution_t {
 
     /** The method that solved the problem. */
     method_t solved_by = method_t::Unset;
+
+    /** Tolerances the returned point meets (CUOPT_LP_STOPPING_CRITERION_*). Set by the barrier and
+     * the simplex methods; for PDLP it follows from the termination status. */
+    i_t stopping_criterion{0};
+    /** Relative objective gap with which the barrier judged the returned point, relative to
+     * 1 + max(|primal|, |dual|); NaN if not measured. gap and relative_gap are those of the
+     * returned objectives, relative to 1 + |primal| + |dual|. */
+    f_t relative_objective_gap{std::numeric_limits<f_t>::quiet_NaN()};
   };
 
   /**

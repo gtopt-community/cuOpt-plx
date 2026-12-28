@@ -24,7 +24,8 @@ class early_cpufj_t : public early_heuristic_t<i_t, f_t, early_cpufj_t<i_t, f_t>
   early_cpufj_t(const optimization_problem_t<i_t, f_t>& op_problem,
                 const typename mip_solver_settings_t<i_t, f_t>::tolerances_t& tolerances,
                 early_incumbent_callback_t<f_t> incumbent_callback,
-                uint64_t seed);
+                uint64_t seed,
+                bool lp_relaxation = false);
 
   ~early_cpufj_t();
 
@@ -32,8 +33,8 @@ class early_cpufj_t : public early_heuristic_t<i_t, f_t, early_cpufj_t<i_t, f_t>
 
   // Callers sharing the team with other work reserve its capacity before sizing this portfolio.
   void start(int n_lanes,
-             bool low_latency                             = false,
-             const std::vector<f_t>& incumbent_assignment = {});
+             bool low_latency                           = false,
+             const std::vector<std::vector<f_t>>& seeds = {});
   // Raises the stop flag without waiting. Call on every running early heuristic before any stop().
   void request_stop();
   void stop();
@@ -53,6 +54,7 @@ class early_cpufj_t : public early_heuristic_t<i_t, f_t, early_cpufj_t<i_t, f_t>
   // Explicit seed for this climber's FJ RNG, resolved once from the solve's base seed (see
   // mip_solver_context_t::base_seed) since this heuristic runs before that context exists.
   uint64_t seed_;
+  bool lp_relaxation_;
   // try_update_best and the incumbent callback behind it are not thread-safe, and every lane
   // reports into them from its own task.
   std::mutex incumbent_mutex_;

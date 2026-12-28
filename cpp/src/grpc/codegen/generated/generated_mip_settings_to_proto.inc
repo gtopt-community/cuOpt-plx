@@ -26,6 +26,8 @@
   pb_settings->set_mip_batch_pdlp_strong_branching(settings.mip_batch_pdlp_strong_branching);
   pb_settings->set_mip_batch_pdlp_reliability_branching(settings.mip_batch_pdlp_reliability_branching);
   pb_settings->set_strong_branching_simplex_iteration_limit(settings.strong_branching_simplex_iteration_limit);
+  pb_settings->set_strong_branching_total_iteration_limit(settings.strong_branching_total_iteration_limit);
+  pb_settings->set_reliability_branching_iteration_limit(settings.reliability_branching_iteration_limit);
   pb_settings->set_max_cut_passes(settings.max_cut_passes);
   pb_settings->set_mir_cuts(settings.mir_cuts);
   pb_settings->set_mixed_integer_gomory_cuts(settings.mixed_integer_gomory_cuts);
@@ -58,3 +60,4 @@
   pb_settings->set_related_vars_time_limit(settings.heuristic_params.related_vars_time_limit);
   pb_settings->set_presolve_max_rounds(settings.heuristic_params.presolve_max_rounds);
   pb_settings->set_papilo_probing_max_badgesize(settings.heuristic_params.papilo_probing_max_badgesize);
+  pb_settings->set_root_bounds_max_rounds(settings.heuristic_params.root_bounds_max_rounds);

@@ -137,6 +137,12 @@ The dual feasibility condition is computed as follows::
 
    dual_feasiblity < absolute_dual_tolerance + relative_dual_tolerance * l2_norm(c)
 
+Dual simplex, primal simplex and the crossover treat a reduced cost below ``1e-6`` (absolute) as
+zero. A value of ``CUOPT_ABSOLUTE_DUAL_TOLERANCE`` below ``1e-6`` also tightens that tolerance, down
+to ``1e-10`` (the log says so when the value is lower); a larger value does not loosen it. The
+relative tolerance does not apply to them, and the LPs inside a MIP keep ``1e-6``. If the costs that
+matter are near ``1e-6`` or below, scale the objective or lower this tolerance.
+
 .. note:: The default value is ``1e-4``.
 
 Relative Dual Tolerance
@@ -366,6 +372,78 @@ rather than only at the end. Removing perturbations earlier helps avoid clean up
 
 .. note:: The default value is ``-1`` (automatic).
 
+Simplex Basis Factor Backend
+""""""""""""""""""""""""""""
+
+``CUOPT_SIMPLEX_FACTOR_BACKEND`` selects the basis LU factorization used by dual simplex, primal simplex clean-up, and CPU crossover.
+
+* ``native`` (``0``, default): cuOpt's right-looking LU with middle-product-form updates
+* ``gtlu`` (``1``): ``gtlu::BasisLu`` from ``gtopt-lu`` (requires a build with ``CUOPT_GTLU_FACTOR=ON``; falls back to ``native`` when not compiled in or when a non-singular factorization fails)
+
+The environment variable ``CUOPT_SIMPLEX_FACTOR_BACKEND=gtlu|native`` overrides the setting for plain LP solves.
+
+Crossover Backend
+"""""""""""""""""
+
+``CUOPT_CROSSOVER_BACKEND`` selects the CPU crossover used after PDLP or barrier, also for the root LP of a MIP.
+
+* ``native`` (``0``, default): cuOpt's crossover (dual push, primal push, and simplex clean-up)
+* ``highs`` (``1``): HiGHS/IPX crossover loaded at run time through the ``highs_xover_*`` C ABI (version 1). The library is the one of ``CUOPT_CROSSOVER_HIGHS_LIBRARY``. When it is unavailable, or crossover fails, cuOpt logs a warning with the reason and falls back to ``native``. A crossover stopped by the time limit, an interrupt or another solver of a concurrent solve ends there, without the fallback (HiGHS stops at once from ABI revision 3 on).
+* ``off`` (``2``): Diagnostic mode that skips crossover and returns the interior point with a non-optimal status.
+
+The environment variable ``CUOPT_CROSSOVER_BACKEND=native|highs|off`` overrides the setting.
+
+Barrier plus crossover on four LPs, seconds of three runs each (laptop GPU, 2 CPU threads, native
+basis factorization, HiGHS library gtopt-1.16.1-dse.6):
+
+.. list-table::
+   :header-rows: 1
+
+   * - LP
+     - Rows
+     - ``highs``
+     - ``native``
+   * - Unit commitment relaxation, 12 hours
+     - 1.0e5
+     - 16.4 / 15.6 / 17.0
+     - 49.0 / 554.8 / 47.5
+   * - Unit commitment relaxation, 24 hours
+     - 2.0e5
+     - 77.1 / 29.0 / 78.9
+     - 237.4 / 194.3 / 248.9 (the last one ended in a numerical error)
+   * - Hydrothermal stage problem
+     - 2.2e4
+     - 12.8 / 12.9 / 12.9
+     - 293.3 / 184.4 / 77.5
+   * - Distribution expansion relaxation
+     - 7.3e4
+     - 11.3 / 11.4 / 12.1
+     - 13.9 / 20.3 / 16.0
+
+The other 23 runs ended ``Optimal`` with the same objective and no row violated by more than
+``3e-8``. On two week-long relaxations of 8e5 and 1.6e6 rows (one run each, 2.1 GHz server CPU, HiGHS
+library gtopt-1.16.1-dse.7) the ``highs`` crossover was stopped unfinished after 13 and 22 minutes;
+the barrier itself took 2 to 4 minutes.
+
+HiGHS Library of Crossover
+""""""""""""""""""""""""""
+
+``CUOPT_CROSSOVER_HIGHS_LIBRARY`` is the absolute path of the ``libhighs`` that ``CUOPT_CROSSOVER_BACKEND=highs`` loads, for example ``/opt/highs/lib/libhighs.so.1``.
+
+* Empty (default): the path given when cuOpt was built, ``-DCUOPT_HIGHS_LIBRARY=/opt/highs/lib/libhighs.so.1`` (CMake). Without it the backend is not available.
+
+cuOpt does not look for the library anywhere else: a bare name is rejected, and the search path of the dynamic linker, symbols already loaded in the process and environment variables (``CUOPT_HIGHS_XOVER_LIBRARY`` of earlier versions) are not used. The log prints the file and the version of the library in use. A remote solve ignores this setting and uses the path of the server's own build.
+
+Crossover Clean-up
+""""""""""""""""""
+
+``CUOPT_CROSSOVER_CLEANUP`` selects the clean-up strategy of the native crossover.
+
+* ``0``: Legacy clean-up (dual phase 1 followed by dual phase 2 with an absolute cost perturbation)
+* ``1`` (default): Scale-aware clean-up (a basis that is primal feasible to a relative tolerance goes straight to primal simplex, and the dual phase 2 cost perturbation is relative to each cost)
+
+.. note:: The default value is ``1``.
+
 Barrier Solver Settings
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -472,6 +550,86 @@ Barrier Iterative Refinement
 
 .. note:: The default value is ``0`` (off).
 
+Barrier Infeasibility Detection
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``CUOPT_BARRIER_INFEASIBILITY_DETECTION`` controls whether the barrier method looks for a certificate of primal infeasibility once the dual objective is well above the primal objective. The problem is reported infeasible only if the dual iterate is verified to exclude any feasible point within 1e8 times the size of the current iterate. Linear programs only: it has no effect with a quadratic objective, second-order cones, or on the root relaxation of a mixed-integer program.
+
+.. note:: The default value is ``true``.
+
+Barrier ADAT Diagonal Shift
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``CUOPT_BARRIER_ADAT_DIAGONAL_SHIFT`` multiplies each diagonal entry of the factorized normal
+equations matrix :math:`A D A^T` by one plus this value. Close to the optimum, rows tied together
+by columns with a very large weight in :math:`D` have pivots below the rounding error of the
+diagonal, and the unshifted factor becomes useless. Iterative refinement solves the unshifted
+system, so the shift does not change the problem being solved.
+
+* ``-1`` (default): automatic, a fixed multiple of the unit roundoff (about ``3e-14``).
+* ``0``: off.
+* A positive value, at most ``1e-2``: that relative shift.
+
+.. note:: It has no effect when the augmented system is solved.
+
+A solve with the shift that ends in a numerical error is run once more from the start without it.
+The log says so, and the status is that of the second solve. In 10 runs over the test LPs that
+changed status, the second solve proved one infeasible LP infeasible (7 of 9 times); it has not
+rescued a feasible LP so far.
+
+Precision of a single row
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The primal test of the barrier is relative to :math:`1 + \|b\|`. In a problem that has large
+right-hand sides, a row with a right-hand side of zero can stay violated by much more than the
+tolerance in an ``Optimal`` solution. On unit-commitment LPs with a network and
+:math:`\|b\| \approx 10^5` the largest violation is about ``1e-4``, in the rows that relate line
+flows to voltage angles; tighter barrier tolerances do not reduce it. The log reports it as ``Worst
+row violation (abs/relative to its own right-hand side)``, for the presolved problem. Use crossover
+when each row has to hold: with the HiGHS crossover the largest violation was ``3e-8`` in the same
+problems.
+
+Barrier Tolerances
+^^^^^^^^^^^^^^^^^^
+
+These set the precision at which the barrier method stops, on its relative residuals (scaled
+problem, after presolve). They apply to linear and quadratic programs, to the barrier of
+``CUOPT_METHOD_CONCURRENT`` and to the root relaxation of a mixed-integer program solved with
+barrier. The relative tolerances ``CUOPT_RELATIVE_PRIMAL_TOLERANCE``,
+``CUOPT_RELATIVE_DUAL_TOLERANCE`` and ``CUOPT_RELATIVE_GAP_TOLERANCE`` do not change this
+precision: for the barrier they only set the relaxed criterion of its fallback.
+
+* ``CUOPT_BARRIER_FEASIBILITY_TOLERANCE``: relative primal and dual residuals. Range
+  ``[1e-16, 0.1]``, default ``1e-8``.
+* ``CUOPT_BARRIER_COMPLEMENTARITY_TOLERANCE``: relative complementarity residual. Range
+  ``[1e-16, 0.1]``, default ``1e-8``.
+* ``CUOPT_BARRIER_OBJECTIVE_GAP_TOLERANCE``: relative gap between the primal and dual
+  objectives. ``0`` (default) is automatic: ``1e-6`` with a quadratic objective or cones, the
+  relative gap tolerance of the solve in a linear program. A positive value, at most ``0.1``, is
+  checked in every case; ``-1`` turns the check off in a linear program.
+
+Out-of-range values are rejected. The barrier log prints the values in use
+(``Barrier tolerances``) and, at the end, which criterion the solution meets: the requested
+precision, the default precision, or only the relaxed tolerances.
+
+The status is ``Optimal`` in the three cases. To tell them apart in a program, read the solution
+attributes ``CUOPT_SOLUTION_ATTR_LP_STOPPING_CRITERION`` (``CUOPT_LP_STOPPING_CRITERION_REQUESTED``,
+``_DEFAULT`` or ``_RELAXED``; ``_VERTEX`` for the optimal basis of a simplex method or crossover)
+and ``CUOPT_SOLUTION_ATTR_LP_RELATIVE_OBJECTIVE_GAP``, the relative gap between the primal and dual
+objectives of the returned point. ``CUOPT_SOLUTION_ATTR_LP_GAP`` is the absolute gap between the two
+objectives that the solution reports; for a vertex it is 0, and with a quadratic objective the
+barrier still reports 0.
+
+If the requested precision is tighter than the default and cannot be reached, the barrier stops
+after 10 iterations without progress (a reduction of the worst residual relative to its tolerance
+by at least 10 %), counted from the first iterate of the default precision, or at the iteration
+or time limit, and returns the best iterate it saved with status ``Optimal``; the log says that
+the requested precision was not reached. Before the default precision is met nothing changes:
+numerical trouble falls back to the relaxed criterion as before.
+
+.. note:: With the defaults the barrier takes the same iterates and the same number of
+   iterations as without these parameters.
+
 Barrier Step Scale
 ^^^^^^^^^^^^^^^^^^^
 
@@ -529,4 +687,4 @@ the linear objective and the right-hand side of the linear equality constraints 
 
 .. note:: The default value is ``false``.
 
-.. note:: Reuse requires that the quadratic objective, the constraint matrix, the row senses, and the variable bounds stay unchanged between solves. Problems with range rows are not supported. When sequence solve is enabled, ``CUOPT_FOLDING`` and ``CUOPT_BARRIER_PRESOLVE_BOUND_FREE_VARIABLES`` are disabled.
+.. note:: Reuse requires that the quadratic objective, the constraint matrix, the row senses, and the variable bounds stay unchanged between solves. Problems with range rows are not supported. When sequence solve is enabled, ``CUOPT_FOLDING`` and ``CUOPT_BARRIER_PRESOLVE_BOUND_FREE_VARIABLES`` are disabled, and the automatic ``CUOPT_DUALIZE`` does not dualize. With ``CUOPT_DUALIZE`` set to 1, barrier solves the dual and later solves do not reuse the cache.

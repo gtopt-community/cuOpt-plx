@@ -20,6 +20,7 @@ from cuopt.linear_programming.solver.solver_parameters import (
     CUOPT_ABSOLUTE_GAP_TOLERANCE,
     CUOPT_ABSOLUTE_PRIMAL_TOLERANCE,
     CUOPT_DUAL_INFEASIBLE_TOLERANCE,
+    CUOPT_DUALIZE,
     CUOPT_INFEASIBILITY_DETECTION,
     CUOPT_ITERATION_LIMIT,
     CUOPT_METHOD,
@@ -47,6 +48,7 @@ from cuopt.linear_programming.solver_settings import (
 from cuopt.linear_programming.problem import (
     Problem,
     CONTINUOUS,
+    MAXIMIZE,
     MINIMIZE,
 )
 
@@ -251,6 +253,13 @@ def _float_bounds_for_param(name):
     """Return (min, max) for float params with tight C++ validation, or (None, None)."""
     if name == "barrier_step_scale":
         return 0.5, 0.9999
+    if name in (
+        "barrier_feasibility_tolerance",
+        "barrier_complementarity_tolerance",
+    ):
+        return 1e-16, 0.1
+    if name == "barrier_adat_diagonal_shift":
+        return 0.0, 0.01
     if name in ("mip_cut_min_orthogonality",):
         return 0.0, 1.0
     if name.endswith("_time_ratio") or name.endswith("_fix_rate"):
@@ -291,6 +300,8 @@ def _non_default_solver_param_value(name, current):
     if name == "pdlp_precision":
         return 1 if int(current) == 0 else 0
     if name == "primal_simplex_pricing":
+        return 0 if int(current) == 1 else 1
+    if name == "crossover_cleanup":
         return 0 if int(current) == 1 else 1
     if name == "mip_objective_step":
         return 0 if int(current) == 1 else 1
@@ -832,6 +843,34 @@ def test_heuristics_only():
     assert solution.get_milp_stats()["solution_bound"] > lower_bound
 
 
+def test_barrier_cudss_threading_layer_loads(capfd):
+    # Test for #2387: the custom cuOpt cuDSS threading layer (only built for
+    # wheels) must load. A failed load just logs a fallback to single-threaded
+    # cuDSS and the solve still succeeds, so check the log.
+    data_model_obj = data_model.DataModel()
+    data_model_obj.set_csr_constraint_matrix(
+        np.array([1.0, 3.0, 3.0, 2.0]),
+        np.array([0, 1, 0, 1]),
+        np.array([0, 2, 4]),
+    )
+    data_model_obj.set_constraint_bounds(np.array([200.0, 160.0]))
+    data_model_obj.set_objective_coefficients(np.array([5.0, 20.0]))
+    data_model_obj.set_row_types(np.array(["L", "L"]))
+    data_model_obj.set_maximize(True)
+
+    settings = solver_settings.SolverSettings()
+    settings.set_parameter(CUOPT_METHOD, SolverMethod.Barrier)
+    settings.set_parameter(CUOPT_PRESOLVE, 0)  # reach cudssSetThreadingLayer
+
+    solution = solver.Solve(data_model_obj, settings)
+    assert solution.get_termination_reason() == "Optimal"
+
+    out = capfd.readouterr()
+    log = out.out + out.err
+    assert "cuDSS Threading layer" in log, log
+    assert "falling back to single-threaded cuDSS" not in log, log
+
+
 def test_bound_in_maximization():
     data_model_obj = data_model.DataModel()
 
@@ -927,3 +966,29 @@ def test_unbounded_problem():
     problem.solve(settings)
 
     assert problem.Status.name == "UnboundedOrInfeasible"
+
+
+@pytest.mark.parametrize("sense", [MINIMIZE, MAXIMIZE])
+@pytest.mark.parametrize("dualize", [0, 1])
+def test_barrier_dualize_keeps_objective_constant(sense, dualize):
+    # min  x + 2y + 10  s.t.  x + y >= 1,  x, y >= 0   ->  11 at (1, 0)
+    # max -x - 2y + 10  s.t.  x + y >= 1,  x, y >= 0   ->   9 at (1, 0)
+    problem = Problem("objective_constant")
+    x = problem.addVariable(lb=0.0, vtype=CONTINUOUS, name="x")
+    y = problem.addVariable(lb=0.0, vtype=CONTINUOUS, name="y")
+    problem.addConstraint(x + y >= 1, name="c1")
+    sign = 1.0 if sense == MINIMIZE else -1.0
+    problem.setObjective(sign * x + 2.0 * sign * y + 10.0, sense=sense)
+    expected = 11.0 if sense == MINIMIZE else 9.0
+
+    settings = SolverSettings()
+    settings.set_parameter(CUOPT_METHOD, SolverMethod.Barrier)
+    settings.set_parameter(CUOPT_PRESOLVE, 0)
+    settings.set_parameter(CUOPT_DUALIZE, dualize)
+    solution = problem.solve(settings)
+
+    assert problem.Status.name == "Optimal"
+    assert x.Value == pytest.approx(1.0, abs=1e-5)
+    assert y.Value == pytest.approx(0.0, abs=1e-5)
+    assert solution.get_primal_objective() == pytest.approx(expected, abs=1e-5)
+    assert solution.get_dual_objective() == pytest.approx(expected, abs=1e-5)

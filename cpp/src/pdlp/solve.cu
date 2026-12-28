@@ -13,21 +13,28 @@
 #include <pdlp/optimal_batch_size_handler/optimal_batch_size_handler.hpp>
 #include <pdlp/pdlp.cuh>
 #include <pdlp/pdlp_constants.hpp>
+#include <pdlp/presolve_claim.hpp>
 #include <pdlp/restart_strategy/pdlp_restart_strategy.cuh>
+#include <pdlp/solve.cuh>
 #include <pdlp/step_size_strategy/adaptive_step_size_strategy.hpp>
 #include <pdlp/translate.hpp>
 #include <pdlp/utilities/ping_pong_graph.cuh>
 #include <pdlp/utilities/problem_checking.cuh>
 #include <pdlp/utils.cuh>
+#include <utilities/gpu_context.hpp>
 #include <utilities/logger.hpp>
+#include <utilities/user_interrupt.hpp>
 
+#include <linear_algebra/roundoff_coefficients.hpp>
 #include <linear_algebra/sort_csr.cuh>
 #include <mip_heuristics/mip_constants.hpp>
 #include <mip_heuristics/presolve/third_party_presolve.hpp>
 #include <mip_heuristics/presolve/trivial_presolve.cuh>
 #include <mip_heuristics/solver.cuh>
+#include <mip_heuristics/root_lp.hpp>
 
 #include <barrier/barrier_transform.hpp>
+#include <barrier/validate_tolerances.hpp>
 #include <cuopt/mathematical_optimization/backend_selection.hpp>
 #include <cuopt/mathematical_optimization/cpu_optimization_problem.hpp>
 #include <cuopt/mathematical_optimization/cpu_optimization_problem_solution.hpp>
@@ -47,7 +54,10 @@
 #include <barrier/sparse_cholesky.cuh>
 
 #include <dual_simplex/crossover.hpp>
+#include <dual_simplex/gtlu_basis_factor.hpp>
+#include <dual_simplex/highs_crossover_backend.hpp>
 #include <dual_simplex/solve.hpp>
+#include <math_optimization/finite_result.cuh>
 #include <math_optimization/tic_toc.hpp>
 #include <pdlp/utilities/problem_checking.cuh>
 
@@ -394,6 +404,22 @@ void adjust_dual_solution_and_reduced_cost(rmm::device_uvector<f_t>& dual_soluti
     stream_view.get());
 }
 
+static pdlp_termination_status_t to_termination_status(simplex::lp_status_t status)
+{
+  switch (status) {
+    case simplex::lp_status_t::OPTIMAL: return pdlp_termination_status_t::Optimal;
+    case simplex::lp_status_t::INFEASIBLE: return pdlp_termination_status_t::PrimalInfeasible;
+    case simplex::lp_status_t::UNBOUNDED: return pdlp_termination_status_t::DualInfeasible;
+    case simplex::lp_status_t::TIME_LIMIT: return pdlp_termination_status_t::TimeLimit;
+    case simplex::lp_status_t::ITERATION_LIMIT: return pdlp_termination_status_t::IterationLimit;
+    case simplex::lp_status_t::CONCURRENT_LIMIT: return pdlp_termination_status_t::ConcurrentLimit;
+    case simplex::lp_status_t::UNBOUNDED_OR_INFEASIBLE:
+      return pdlp_termination_status_t::UnboundedOrInfeasible;
+    case simplex::lp_status_t::INTERRUPTED: return pdlp_termination_status_t::Interrupted;
+    default: return pdlp_termination_status_t::NumericalError;
+  }
+}
+
 template <typename i_t, typename f_t>
 optimization_problem_solution_t<i_t, f_t> convert_dual_simplex_sol(
   const simplex::lp_solution_t<i_t, f_t>& solution,
@@ -408,21 +434,6 @@ optimization_problem_solution_t<i_t, f_t> convert_dual_simplex_sol(
   f_t norm_rhs,
   method_t method)
 {
-  auto to_termination_status = [](simplex::lp_status_t status) {
-    switch (status) {
-      case simplex::lp_status_t::OPTIMAL: return pdlp_termination_status_t::Optimal;
-      case simplex::lp_status_t::INFEASIBLE: return pdlp_termination_status_t::PrimalInfeasible;
-      case simplex::lp_status_t::UNBOUNDED: return pdlp_termination_status_t::DualInfeasible;
-      case simplex::lp_status_t::TIME_LIMIT: return pdlp_termination_status_t::TimeLimit;
-      case simplex::lp_status_t::ITERATION_LIMIT: return pdlp_termination_status_t::IterationLimit;
-      case simplex::lp_status_t::CONCURRENT_LIMIT:
-        return pdlp_termination_status_t::ConcurrentLimit;
-      case simplex::lp_status_t::UNBOUNDED_OR_INFEASIBLE:
-        return pdlp_termination_status_t::UnboundedOrInfeasible;
-      default: return pdlp_termination_status_t::NumericalError;
-    }
-  };
-
   rmm::device_uvector<f_t> final_primal_solution =
     cuopt::device_copy(solution.x, handle_ptr->get_stream());
   rmm::device_uvector<f_t> final_dual_solution =
@@ -442,11 +453,26 @@ optimization_problem_solution_t<i_t, f_t> convert_dual_simplex_sol(
   std::vector<
     typename optimization_problem_solution_t<i_t, f_t>::additional_termination_information_t>
     info(1);
-  info[0].solved_by                       = method;
-  info[0].primal_objective                = solution.user_objective;
-  info[0].dual_objective                  = solution.user_objective;
-  info[0].gap                             = 0.0;
-  info[0].relative_gap                    = 0.0;
+  info[0].solved_by              = method;
+  info[0].stopping_criterion     = solution.stopping_criterion;
+  info[0].relative_objective_gap = solution.relative_objective_gap;
+  // The simplex methods (and the crossover after PDLP) end at an optimal vertex
+  if (status == simplex::lp_status_t::OPTIMAL && method != method_t::Barrier &&
+      solution.stopping_criterion == CUOPT_LP_STOPPING_CRITERION_NOT_REPORTED) {
+    info[0].stopping_criterion = CUOPT_LP_STOPPING_CRITERION_VERTEX;
+  }
+  const f_t primal_objective = solution.user_objective;
+  const f_t dual_objective =
+    std::isfinite(solution.user_dual_objective) ? solution.user_dual_objective : primal_objective;
+  const f_t gap            = std::isfinite(solution.user_dual_objective)
+                               ? std::abs(primal_objective - dual_objective)
+                               : f_t{0};
+  info[0].primal_objective = primal_objective;
+  info[0].dual_objective   = dual_objective;
+  info[0].gap              = gap;
+  // As for PDLP (convergence_information_t)
+  info[0].relative_gap =
+    gap > 0 ? gap / (1.0 + std::abs(primal_objective) + std::abs(dual_objective)) : 0.0;
   info[0].solve_time                      = duration;
   info[0].number_of_steps_taken           = solution.iterations;
   info[0].total_number_of_attempted_steps = solution.iterations;
@@ -545,6 +571,21 @@ bool effective_eliminate_free_variables(pdlp_solver_settings_t<i_t, f_t> const& 
   return !settings.sequence_solve;
 }
 
+// Largest reduced cost of the wrong sign that the simplex methods and the crossover accept, on
+// the scaled LP. A user who asks for less than the simplex default (1e-6) gets it; a larger
+// absolute_dual_tolerance, such as the PDLP default, does not loosen the simplex. Below 1e-10
+// roundoff decides. The LPs inside a MIP keep the default.
+constexpr double min_simplex_dual_tolerance = 1e-10;
+
+template <typename i_t, typename f_t>
+f_t simplex_dual_tolerance(pdlp_solver_settings_t<i_t, f_t> const& settings, f_t simplex_default)
+{
+  if (settings.inside_mip) { return simplex_default; }
+  return std::clamp(static_cast<f_t>(settings.tolerances.absolute_dual_tolerance),
+                    f_t(min_simplex_dual_tolerance),
+                    simplex_default);
+}
+
 template <typename i_t, typename f_t>
 bool is_cached_sequence_resolve(pdlp_solver_settings_t<i_t, f_t> const& settings)
 {
@@ -568,10 +609,24 @@ std::tuple<simplex::lp_solution_t<i_t, f_t>, simplex::lp_status_t, f_t, f_t, f_t
   barrier_settings.time_limit           = settings.time_limit;
   barrier_settings.iteration_limit      = settings.iteration_limit;
   barrier_settings.concurrent_halt      = settings.concurrent_halt;
+  barrier_settings.user_interrupt       = settings.user_interrupt;
   barrier_settings.initial_perturbation = settings.initial_perturbation;
   barrier_settings.remove_perturbation  = settings.remove_perturbation;
   barrier_settings.primal_pricing       = settings.primal_pricing;
-  barrier_settings.folding              = settings.folding;
+  barrier_settings.dual_tol = simplex_dual_tolerance(settings, barrier_settings.dual_tol);
+  barrier_settings.simplex_factor_backend =
+    simplex::resolve_simplex_factor_backend(settings.simplex_factor_backend);
+  barrier_settings.gtlu_roundoff_drop =
+    simplex::resolve_gtlu_roundoff_drop(settings.simplex_gtlu_roundoff_drop);
+  barrier_settings.gtlu_refactor_growth =
+    simplex::resolve_gtlu_refactor_growth(barrier_settings.gtlu_refactor_growth);
+  barrier_settings.crossover_cleanup = settings.crossover_cleanup;
+  barrier_settings.crossover_backend =
+    simplex::resolve_crossover_backend(settings.crossover_backend);
+  barrier_settings.crossover_highs_cleanup =
+    simplex::resolve_crossover_highs_cleanup(settings.crossover_highs_cleanup);
+  barrier_settings.crossover_highs_library = settings.crossover_highs_library;
+  barrier_settings.folding                 = settings.folding;
   // Folding rewrites rows, so a sequence LP cannot replay an RHS update through the cache.
   if (settings.sequence_solve && user_problem.Q_values.empty() &&
       user_problem.second_order_cone_dims.empty()) {
@@ -590,19 +645,45 @@ std::tuple<simplex::lp_solution_t<i_t, f_t>, simplex::lp_status_t, f_t, f_t, f_t
   barrier_settings.crossover                        = settings.crossover;
   barrier_settings.eliminate_dense_columns          = settings.eliminate_dense_columns;
   barrier_settings.barrier_iterative_refinement     = settings.barrier_iterative_refinement;
+  // Not for the root LP of a MIP: the diversity manager would hand the point of an
+  // infeasible LP over to branch and bound, whose dual simplex proves infeasibility.
+  barrier_settings.barrier_infeasibility_detection =
+    settings.barrier_infeasibility_detection && !settings.inside_mip;
   barrier_settings.barrier_adaptive_regularization  = settings.barrier_adaptive_regularization;
   barrier_settings.barrier_primal_regularization    = settings.barrier_primal_regularization;
   barrier_settings.barrier_dual_regularization      = settings.barrier_dual_regularization;
+  barrier_settings.barrier_adat_diagonal_shift      = settings.barrier_adat_diagonal_shift;
   barrier_settings.barrier_soc_threshold            = settings.barrier_soc_threshold;
   barrier_settings.barrier_step_scale               = settings.barrier_step_scale;
   barrier_settings.qcqp_ruiz_equilibration          = settings.qcqp_ruiz_equilibration;
   barrier_settings.gpu_ruiz_nnz_threshold           = settings.gpu_ruiz_nnz_threshold;
+  barrier_settings.barrier_remove_fixed_variables   = settings.barrier_remove_fixed_variables;
+  barrier_settings.barrier_primal_proximal          = settings.barrier_primal_proximal;
   barrier_settings.cudss_deterministic              = settings.cudss_deterministic;
-  barrier_settings.barrier_relaxed_feasibility_tol  = settings.tolerances.relative_primal_tolerance;
-  barrier_settings.barrier_relaxed_optimality_tol   = settings.tolerances.relative_dual_tolerance;
+  barrier_settings.barrier_relative_feasibility_tol = settings.barrier_feasibility_tolerance;
+  barrier_settings.barrier_relative_optimality_tol  = settings.barrier_feasibility_tolerance;
+  barrier_settings.barrier_relative_complementarity_tol =
+    settings.barrier_complementarity_tolerance;
+  const bool linear_program =
+    user_problem.Q_values.empty() && user_problem.second_order_cone_dims.empty();
+  if (const f_t gap =
+        barrier::requested_objective_gap_tolerance(settings.barrier_objective_gap_tolerance,
+                                                   settings.tolerances.relative_gap_tolerance,
+                                                   linear_program,
+                                                   settings.inside_mip);
+      gap > 0) {
+    barrier_settings.barrier_relative_objective_gap_tol = gap;
+    barrier_settings.barrier_check_objective_gap        = true;
+  }
+  barrier_settings.barrier_relaxed_feasibility_tol = settings.tolerances.relative_primal_tolerance;
+  barrier_settings.barrier_relaxed_optimality_tol  = settings.tolerances.relative_dual_tolerance;
   barrier_settings.barrier_relaxed_complementarity_tol = settings.tolerances.relative_gap_tolerance;
   barrier_settings.barrier_relaxed_relative_objective_gap_tol =
     settings.tolerances.relative_gap_tolerance;
+  // The cache maps updates of c and b onto the primal LP. A dualized LP swaps their roles, so
+  // the automatic choice resolves to 0 for a sequence solve. An explicit 1 is honored and
+  // forgoes reuse (see solve_linear_program_with_barrier).
+  if (settings.sequence_solve && settings.dualize < 0) { barrier_settings.dualize = 0; }
   if (barrier_settings.concurrent_halt != nullptr) {
     // Don't show the barrier log in concurrent mode. Show the PDLP log instead
     barrier_settings.log.log = false;
@@ -612,7 +693,8 @@ std::tuple<simplex::lp_solution_t<i_t, f_t>, simplex::lp_status_t, f_t, f_t, f_t
   auto status = simplex::solve_linear_program_with_barrier<i_t, f_t>(
     user_problem, barrier_settings, timer.get_tic_start(), solution, cache, handle_ptr);
 
-  if (status == simplex::lp_status_t::OPTIMAL) {
+  if (status == simplex::lp_status_t::OPTIMAL ||
+      (status == simplex::lp_status_t::INTERRUPTED && solution.has_interrupted_iterate)) {
     barrier::project_barrier_solution_to_model_variables(user_problem, solution);
   }
 
@@ -652,6 +734,63 @@ optimization_problem_solution_t<i_t, f_t> run_barrier(
 }
 
 template <typename i_t, typename f_t>
+background_barrier_t<i_t, f_t>::background_barrier_t(
+  mip::problem_t<i_t, f_t>& problem, pdlp_solver_settings_t<i_t, f_t> const& settings)
+  : settings_(settings),
+    timer_(settings.time_limit),
+    host_problem_(std::make_unique<simplex::user_problem_t<i_t, f_t>>(
+      cuopt_problem_to_user_problem<i_t, f_t>(problem.handle_ptr, problem, false))),
+    lp_status_(simplex::lp_status_t::CONCURRENT_LIMIT)
+{
+  cuopt_expects(settings.concurrent_halt != nullptr,
+                error_type_t::RuntimeError,
+                "A background barrier needs a halt flag");
+}
+
+template <typename i_t, typename f_t>
+background_barrier_t<i_t, f_t>::~background_barrier_t() = default;
+
+template <typename i_t, typename f_t>
+void background_barrier_t<i_t, f_t>::run()
+{
+  try {
+    if (settings_.concurrent_halt->load() == 0) {
+      std::optional<raft::device_setter> other_gpu;
+      if (settings_.num_gpus > 1) { other_gpu.emplace(mip::second_gpu_of_a_solve); }
+      handle_     = std::make_unique<raft::handle_t>(cuda::stream_ref{cudaStreamPerThread});
+      auto result = run_barrier(*host_problem_, settings_, timer_, handle_.get());
+      handle_->sync_stream();
+      solution_            = std::move(std::get<0>(result));
+      lp_status_           = std::get<1>(result);
+      norm_user_objective_ = std::get<3>(result);
+      norm_rhs_            = std::get<4>(result);
+    }
+  } catch (const std::exception& e) {
+    CUOPT_LOG_ERROR("Exception in the background barrier: %s", e.what());
+    lp_status_ = simplex::lp_status_t::NUMERICAL_ISSUES;
+    // Whoever waits for the end of run() also waits for the GPU
+    if (handle_) { static_cast<void>(cudaStreamSynchronize(handle_->get_stream().get())); }
+  }
+  host_problem_.reset();
+  status_     = to_termination_status(lp_status_);
+  solve_time_ = timer_.elapsed_time();
+  finished_.store(true, std::memory_order_release);
+}
+
+template <typename i_t, typename f_t>
+optimization_problem_solution_t<i_t, f_t> background_barrier_t<i_t, f_t>::solution(
+  mip::problem_t<i_t, f_t>& problem) const
+{
+  return convert_dual_simplex_sol(problem,
+                                  solution_,
+                                  lp_status_,
+                                  static_cast<f_t>(solve_time_),
+                                  norm_user_objective_,
+                                  norm_rhs_,
+                                  method_t::Barrier);
+}
+
+template <typename i_t, typename f_t>
 void run_barrier_thread(
   const simplex::user_problem_t<i_t, f_t>& problem,
   pdlp_solver_settings_t<i_t, f_t> const& settings,
@@ -682,9 +821,27 @@ std::tuple<simplex::lp_solution_t<i_t, f_t>, simplex::lp_status_t, f_t, f_t, f_t
   dual_simplex_settings.time_limit           = settings.time_limit;
   dual_simplex_settings.iteration_limit      = settings.iteration_limit;
   dual_simplex_settings.concurrent_halt      = settings.concurrent_halt;
+  dual_simplex_settings.user_interrupt       = settings.user_interrupt;
   dual_simplex_settings.initial_perturbation = settings.initial_perturbation;
   dual_simplex_settings.remove_perturbation  = settings.remove_perturbation;
   dual_simplex_settings.primal_pricing       = settings.primal_pricing;
+  dual_simplex_settings.dual_tol = simplex_dual_tolerance(settings, dual_simplex_settings.dual_tol);
+  dual_simplex_settings.simplex_factor_backend =
+    simplex::resolve_simplex_factor_backend(settings.simplex_factor_backend);
+  dual_simplex_settings.gtlu_roundoff_drop =
+    simplex::resolve_gtlu_roundoff_drop(settings.simplex_gtlu_roundoff_drop);
+  dual_simplex_settings.gtlu_refactor_growth =
+    simplex::resolve_gtlu_refactor_growth(dual_simplex_settings.gtlu_refactor_growth);
+  if (dual_simplex_settings.simplex_factor_backend == 1) {
+    dual_simplex_settings.log.printf("Simplex basis factorisation: gtlu\n");
+  }
+  dual_simplex_settings.crossover_cleanup = settings.crossover_cleanup;
+  dual_simplex_settings.crossover_backend =
+    simplex::resolve_crossover_backend(settings.crossover_backend);
+  dual_simplex_settings.crossover_highs_cleanup =
+    simplex::resolve_crossover_highs_cleanup(settings.crossover_highs_cleanup);
+  dual_simplex_settings.crossover_highs_library = settings.crossover_highs_library;
+  dual_simplex_settings.scale_rows              = settings.dual_simplex_scale_rows;
   if (dual_simplex_settings.concurrent_halt != nullptr) {
     // Don't show the dual simplex log in concurrent mode. Show the PDLP log instead
     dual_simplex_settings.log.log = false;
@@ -740,7 +897,21 @@ std::tuple<simplex::lp_solution_t<i_t, f_t>, simplex::lp_status_t, f_t, f_t, f_t
   primal_settings.time_limit      = settings.time_limit;
   primal_settings.iteration_limit = settings.iteration_limit;
   primal_settings.concurrent_halt = settings.concurrent_halt;
+  primal_settings.user_interrupt  = settings.user_interrupt;
   primal_settings.primal_pricing  = settings.primal_pricing;
+  primal_settings.dual_tol        = simplex_dual_tolerance(settings, primal_settings.dual_tol);
+  primal_settings.simplex_factor_backend =
+    simplex::resolve_simplex_factor_backend(settings.simplex_factor_backend);
+  primal_settings.gtlu_roundoff_drop =
+    simplex::resolve_gtlu_roundoff_drop(settings.simplex_gtlu_roundoff_drop);
+  primal_settings.gtlu_refactor_growth =
+    simplex::resolve_gtlu_refactor_growth(primal_settings.gtlu_refactor_growth);
+  primal_settings.crossover_cleanup = settings.crossover_cleanup;
+  primal_settings.crossover_backend =
+    simplex::resolve_crossover_backend(settings.crossover_backend);
+  primal_settings.crossover_highs_cleanup =
+    simplex::resolve_crossover_highs_cleanup(settings.crossover_highs_cleanup);
+  primal_settings.crossover_highs_library = settings.crossover_highs_library;
   if (primal_settings.concurrent_halt != nullptr) {
     // Don't show the primal simplex log in concurrent mode. Show the PDLP log instead
     primal_settings.log.log = false;
@@ -831,31 +1002,37 @@ static optimization_problem_solution_t<i_t, double> run_pdlp_solver_in_fp32(
     static_cast<float>(settings.tolerances.primal_infeasible_tolerance);
   fs.tolerances.dual_infeasible_tolerance =
     static_cast<float>(settings.tolerances.dual_infeasible_tolerance);
-  fs.detect_infeasibility            = settings.detect_infeasibility;
-  fs.strict_infeasibility            = settings.strict_infeasibility;
-  fs.iteration_limit                 = settings.iteration_limit;
-  fs.time_limit                      = static_cast<float>(settings.time_limit);
-  fs.pdlp_solver_mode                = settings.pdlp_solver_mode;
-  fs.log_to_console                  = settings.log_to_console;
-  fs.log_file                        = settings.log_file;
-  fs.per_constraint_residual         = settings.per_constraint_residual;
-  fs.save_best_primal_so_far         = settings.save_best_primal_so_far;
-  fs.first_primal_feasible           = settings.first_primal_feasible;
-  fs.all_primal_feasible             = settings.all_primal_feasible;
-  fs.eliminate_dense_columns         = settings.eliminate_dense_columns;
-  fs.barrier_iterative_refinement    = settings.barrier_iterative_refinement;
-  fs.barrier_adaptive_regularization = settings.barrier_adaptive_regularization;
-  fs.barrier_primal_regularization   = settings.barrier_primal_regularization;
-  fs.barrier_dual_regularization     = settings.barrier_dual_regularization;
-  fs.barrier_step_scale              = settings.barrier_step_scale;
-  fs.pdlp_precision                  = pdlp_precision_t::DefaultPrecision;
-  fs.method                          = method_t::PDLP;
-  fs.inside_mip                      = settings.inside_mip;
-  fs.hyper_params                    = settings.hyper_params;
-  fs.presolver                       = settings.presolver;
-  fs.num_gpus                        = settings.num_gpus;
-  fs.large_nnz_threshold             = settings.large_nnz_threshold;
-  fs.concurrent_halt                 = settings.concurrent_halt;
+  fs.detect_infeasibility              = settings.detect_infeasibility;
+  fs.strict_infeasibility              = settings.strict_infeasibility;
+  fs.iteration_limit                   = settings.iteration_limit;
+  fs.time_limit                        = static_cast<float>(settings.time_limit);
+  fs.pdlp_solver_mode                  = settings.pdlp_solver_mode;
+  fs.log_to_console                    = settings.log_to_console;
+  fs.log_file                          = settings.log_file;
+  fs.per_constraint_residual           = settings.per_constraint_residual;
+  fs.save_best_primal_so_far           = settings.save_best_primal_so_far;
+  fs.first_primal_feasible             = settings.first_primal_feasible;
+  fs.all_primal_feasible               = settings.all_primal_feasible;
+  fs.eliminate_dense_columns           = settings.eliminate_dense_columns;
+  fs.barrier_iterative_refinement      = settings.barrier_iterative_refinement;
+  fs.barrier_infeasibility_detection   = settings.barrier_infeasibility_detection;
+  fs.barrier_adaptive_regularization   = settings.barrier_adaptive_regularization;
+  fs.barrier_primal_regularization     = settings.barrier_primal_regularization;
+  fs.barrier_dual_regularization       = settings.barrier_dual_regularization;
+  fs.barrier_adat_diagonal_shift       = settings.barrier_adat_diagonal_shift;
+  fs.barrier_step_scale                = settings.barrier_step_scale;
+  fs.barrier_feasibility_tolerance     = settings.barrier_feasibility_tolerance;
+  fs.barrier_complementarity_tolerance = settings.barrier_complementarity_tolerance;
+  fs.barrier_objective_gap_tolerance   = settings.barrier_objective_gap_tolerance;
+  fs.pdlp_precision                    = pdlp_precision_t::DefaultPrecision;
+  fs.method                            = method_t::PDLP;
+  fs.inside_mip                        = settings.inside_mip;
+  fs.hyper_params                      = settings.hyper_params;
+  fs.presolver                         = settings.presolver;
+  fs.num_gpus                          = settings.num_gpus;
+  fs.large_nnz_threshold               = settings.large_nnz_threshold;
+  fs.concurrent_halt                   = settings.concurrent_halt;
+  fs.user_interrupt                    = settings.user_interrupt;
 
   pdlp::pdlp_solver_t<i_t, float> solver(float_problem, fs, is_batch_mode);
   if (settings.inside_mip) { solver.set_inside_mip(true); }
@@ -889,6 +1066,8 @@ static optimization_problem_solution_t<i_t, double> run_pdlp_solver_in_fp32(
     di.dual_ray_linear_objective       = static_cast<double>(fi.dual_ray_linear_objective);
     di.solve_time                      = fi.solve_time;
     di.solved_by                       = fi.solved_by;
+    di.stopping_criterion              = fi.stopping_criterion;
+    di.relative_objective_gap          = static_cast<double>(fi.relative_objective_gap);
     term_infos.push_back(di);
   }
 
@@ -976,6 +1155,7 @@ optimization_problem_solution_t<i_t, f_t> run_pdlp(mip::problem_t<i_t, f_t>& pro
   auto pdlp_solve_time = timer_pdlp.elapsed_time();
   sol.set_solve_time(timer.elapsed_time());
   CUOPT_LOG_CONDITIONAL_INFO(!settings.inside_mip, "PDLP finished");
+  CUOPT_LOG_CONDITIONAL_INFO(!settings.inside_mip, "PDLP solve time: %.4fs", pdlp_solve_time);
   if (sol.get_termination_status() != pdlp_termination_status_t::ConcurrentLimit) {
     CUOPT_LOG_CONDITIONAL_INFO(!settings.inside_mip,
                                "Status: %s   Objective: %.8e  Iterations: %d  Time: %.3fs",
@@ -998,9 +1178,28 @@ optimization_problem_solution_t<i_t, f_t> run_pdlp(mip::problem_t<i_t, f_t>& pro
       dual_simplex_settings.time_limit           = settings.time_limit;
       dual_simplex_settings.iteration_limit      = settings.iteration_limit;
       dual_simplex_settings.concurrent_halt      = settings.concurrent_halt;
+      dual_simplex_settings.user_interrupt       = settings.user_interrupt;
       dual_simplex_settings.initial_perturbation = settings.initial_perturbation;
       dual_simplex_settings.remove_perturbation  = settings.remove_perturbation;
       dual_simplex_settings.primal_pricing       = settings.primal_pricing;
+      dual_simplex_settings.dual_tol =
+        simplex_dual_tolerance(settings, dual_simplex_settings.dual_tol);
+      dual_simplex_settings.simplex_factor_backend =
+        simplex::resolve_simplex_factor_backend(settings.simplex_factor_backend);
+      dual_simplex_settings.gtlu_roundoff_drop =
+        simplex::resolve_gtlu_roundoff_drop(settings.simplex_gtlu_roundoff_drop);
+      dual_simplex_settings.gtlu_refactor_growth =
+        simplex::resolve_gtlu_refactor_growth(dual_simplex_settings.gtlu_refactor_growth);
+      dual_simplex_settings.crossover_cleanup = settings.crossover_cleanup;
+      dual_simplex_settings.crossover_backend =
+        simplex::resolve_crossover_backend(settings.crossover_backend);
+      dual_simplex_settings.crossover_highs_cleanup =
+        simplex::resolve_crossover_highs_cleanup(settings.crossover_highs_cleanup);
+      dual_simplex_settings.crossover_highs_library = settings.crossover_highs_library;
+      dual_simplex_settings.log.printf(
+        "PDLP crossover backends: lu=%s crossover=%s\n",
+        dual_simplex_settings.simplex_factor_backend == 1 ? "gtlu" : "native",
+        simplex::crossover_backend_name(dual_simplex_settings.crossover_backend));
       simplex::lp_solution_t<i_t, f_t> vertex_solution(lp.num_rows, lp.num_cols);
       std::vector<simplex::variable_status_t> vstatus(lp.num_cols);
       simplex::crossover_status_t crossover_status = simplex::crossover(lp,
@@ -1009,6 +1208,12 @@ optimization_problem_solution_t<i_t, f_t> run_pdlp(mip::problem_t<i_t, f_t>& pro
                                                                         timer.get_tic_start(),
                                                                         vertex_solution,
                                                                         vstatus);
+      // The crossover LP has a slack column per row (translate_to_crossover_problem): its x and
+      // z have n_variables + n_constraints entries. Return the model's n_variables only; the
+      // full vectors overran the caller's n-sized buffers in cuOptGetPrimalSolution /
+      // cuOptGetReducedCosts (heap corruption) and broke PAPILO postsolve (SIGSEGV).
+      vertex_solution.x.resize(problem.n_variables);
+      vertex_solution.z.resize(problem.n_variables);
       pdlp_termination_status_t termination_status = pdlp_termination_status_t::TimeLimit;
       auto to_termination_status                   = [](simplex::crossover_status_t status) {
         switch (status) {
@@ -1026,42 +1231,57 @@ optimization_problem_solution_t<i_t, f_t> run_pdlp(mip::problem_t<i_t, f_t>& pro
         }
       };
       termination_status = to_termination_status(crossover_status);
-      if (crossover_status == simplex::crossover_status_t::OPTIMAL) { crossover_info = 0; }
-      rmm::device_uvector<f_t> final_primal_solution =
-        cuopt::device_copy(vertex_solution.x, problem.handle_ptr->get_stream());
-      rmm::device_uvector<f_t> final_dual_solution =
-        cuopt::device_copy(vertex_solution.y, problem.handle_ptr->get_stream());
-      rmm::device_uvector<f_t> final_reduced_cost =
-        cuopt::device_copy(vertex_solution.z, problem.handle_ptr->get_stream());
-      problem.handle_ptr->sync_stream();
-      // Negate dual variables and reduced costs for maximization problems
-      if (problem.maximize) {
-        adjust_dual_solution_and_reduced_cost(
-          final_dual_solution, final_reduced_cost, problem.handle_ptr->get_stream());
+      if (crossover_status == simplex::crossover_status_t::OPTIMAL) {
+        crossover_info = 0;
+        rmm::device_uvector<f_t> final_primal_solution =
+          cuopt::device_copy(vertex_solution.x, problem.handle_ptr->get_stream());
+        rmm::device_uvector<f_t> final_dual_solution =
+          cuopt::device_copy(vertex_solution.y, problem.handle_ptr->get_stream());
+        rmm::device_uvector<f_t> final_reduced_cost =
+          cuopt::device_copy(vertex_solution.z, problem.handle_ptr->get_stream());
         problem.handle_ptr->sync_stream();
-      }
+        // Negate dual variables and reduced costs for maximization problems
+        if (problem.maximize) {
+          adjust_dual_solution_and_reduced_cost(
+            final_dual_solution, final_reduced_cost, problem.handle_ptr->get_stream());
+          problem.handle_ptr->sync_stream();
+        }
 
-      // Should be filled with more information from dual simplex
-      std::vector<
-        typename optimization_problem_solution_t<i_t, f_t>::additional_termination_information_t>
-        info(1);
-      info[0].primal_objective      = vertex_solution.user_objective;
-      info[0].number_of_steps_taken = vertex_solution.iterations;
-      auto crossover_end            = std::chrono::high_resolution_clock::now();
-      auto crossover_duration =
-        std::chrono::duration_cast<std::chrono::milliseconds>(crossover_end - start_solver);
-      info[0].solve_time = crossover_duration.count() / 1000.0;
-      auto sol_crossover = optimization_problem_solution_t<i_t, f_t>(final_primal_solution,
-                                                                     final_dual_solution,
-                                                                     final_reduced_cost,
-                                                                     problem.objective_name,
-                                                                     problem.var_names,
-                                                                     problem.row_names,
-                                                                     std::move(info),
-                                                                     {termination_status});
-      sol.copy_from(problem.handle_ptr, sol_crossover);
-      CUOPT_LOG_CONDITIONAL_INFO(
-        !settings.inside_mip, "Crossover status %s", sol.get_termination_status_string().c_str());
+        // Should be filled with more information from dual simplex
+        std::vector<
+          typename optimization_problem_solution_t<i_t, f_t>::additional_termination_information_t>
+          info(1);
+        info[0].primal_objective      = vertex_solution.user_objective;
+        info[0].dual_objective        = vertex_solution.user_objective;
+        info[0].gap                   = 0.0;
+        info[0].relative_gap          = 0.0;
+        info[0].number_of_steps_taken = vertex_solution.iterations;
+        info[0].stopping_criterion    = CUOPT_LP_STOPPING_CRITERION_VERTEX;
+        auto crossover_end            = std::chrono::high_resolution_clock::now();
+        auto crossover_duration =
+          std::chrono::duration_cast<std::chrono::milliseconds>(crossover_end - start_solver);
+        info[0].solve_time = crossover_duration.count() / 1000.0;
+        auto sol_crossover = optimization_problem_solution_t<i_t, f_t>(final_primal_solution,
+                                                                       final_dual_solution,
+                                                                       final_reduced_cost,
+                                                                       problem.objective_name,
+                                                                       problem.var_names,
+                                                                       problem.row_names,
+                                                                       std::move(info),
+                                                                       {termination_status});
+        sol.copy_from(problem.handle_ptr, sol_crossover);
+        CUOPT_LOG_CONDITIONAL_INFO(
+          !settings.inside_mip, "Crossover status %s", sol.get_termination_status_string().c_str());
+      } else {
+        // Crossover stopped short of an optimal vertex: vertex_solution is incomplete (a partial
+        // basic x, user_objective NaN). Keep PDLP's solution and objective and report why there
+        // is no vertex, instead of returning that x with a NaN objective.
+        sol.set_termination_status(termination_status);
+        CUOPT_LOG_CONDITIONAL_INFO(!settings.inside_mip,
+                                   "Crossover did not reach an optimal vertex: returning the PDLP "
+                                   "solution with status %s",
+                                   sol.get_termination_status_string().c_str());
+      }
     }
     if (settings.method == method_t::Concurrent && settings.concurrent_halt != nullptr &&
         crossover_info == 0 && sol.get_termination_status() == pdlp_termination_status_t::Optimal) {
@@ -1940,12 +2160,40 @@ optimization_problem_solution_t<i_t, f_t> run_concurrent(
       "Dual   residual (abs/rel): %8.2e/%8.2e",
       sol_pdlp.get_additional_termination_information().l2_dual_residual,
       sol_pdlp.get_additional_termination_information().l2_relative_dual_residual);
+    // The barrier's own log is off in a concurrent solve: say when "Optimal" is not the requested
+    // precision
+    CUOPT_LOG_CONDITIONAL_INFO(
+      !settings.inside_mip,
+      "Stopping criterion: %s (relative objective gap %.1e)",
+      simplex::stopping_criterion_name(
+        sol_pdlp.get_additional_termination_information().stopping_criterion),
+      double(sol_pdlp.get_additional_termination_information().relative_objective_gap));
     return sol_pdlp;
   } else if (sol_pdlp.get_termination_status() == pdlp_termination_status_t::Optimal) {
     sol_dual_simplex_ptr.reset();
     sol_barrier_ptr.reset();
     CUOPT_LOG_CONDITIONAL_INFO(!settings.inside_mip, "Solved with PDLP");
     return sol_pdlp;
+  } else if (!settings.inside_mip &&
+             (barrier_status == simplex::lp_status_t::INFEASIBLE ||
+              barrier_status == simplex::lp_status_t::UNBOUNDED ||
+              barrier_status == simplex::lp_status_t::UNBOUNDED_OR_INFEASIBLE)) {
+    // The barrier halted the other solvers, so its status is the only conclusive one.
+    sol_dual_simplex_ptr.reset();
+    auto sol_barrier = convert_dual_simplex_sol(problem,
+                                                std::get<0>(*sol_barrier_ptr),
+                                                std::get<1>(*sol_barrier_ptr),
+                                                std::get<2>(*sol_barrier_ptr),
+                                                std::get<3>(*sol_barrier_ptr),
+                                                std::get<4>(*sol_barrier_ptr),
+                                                method_t::Barrier);
+    sol_barrier_ptr.reset();
+    sol_barrier.set_solve_time(end_time);
+    CUOPT_LOG_CONDITIONAL_INFO(!settings.inside_mip,
+                               "Solved with barrier\nStatus: %s   Time: %.3fs",
+                               sol_barrier.get_termination_status_string().c_str(),
+                               end_time);
+    return sol_barrier;
   } else if (!settings.inside_mip &&
              sol_pdlp.get_termination_status() == pdlp_termination_status_t::ConcurrentLimit &&
              sol_dual_simplex_ptr != nullptr) {
@@ -1970,7 +2218,7 @@ optimization_problem_solution_t<i_t, f_t> run_concurrent(
 }
 
 template <typename i_t, typename f_t>
-optimization_problem_solution_t<i_t, f_t> solve_lp_with_method(
+static optimization_problem_solution_t<i_t, f_t> dispatch_lp_method(
   mip::problem_t<i_t, f_t>& problem,
   pdlp_solver_settings_t<i_t, f_t> const& settings,
   const timer_t& timer,
@@ -2006,6 +2254,33 @@ optimization_problem_solution_t<i_t, f_t> solve_lp_with_method(
 }
 
 template <typename i_t, typename f_t>
+optimization_problem_solution_t<i_t, f_t> solve_lp_with_method(
+  mip::problem_t<i_t, f_t>& problem,
+  pdlp_solver_settings_t<i_t, f_t> const& settings,
+  const timer_t& timer,
+  bool is_batch_mode)
+{
+  if (settings.tolerances.absolute_dual_tolerance < min_simplex_dual_tolerance) {
+    CUOPT_LOG_CONDITIONAL_INFO(!settings.inside_mip,
+                               "absolute_dual_tolerance %.1e is below the limit of the simplex "
+                               "methods and the crossover: they use %.1e",
+                               static_cast<double>(settings.tolerances.absolute_dual_tolerance),
+                               min_simplex_dual_tolerance);
+  }
+  auto solution = dispatch_lp_method(problem, settings, timer, is_batch_mode);
+  // The inner loops stop on the user interrupt through the concurrent-halt checks
+  // (cuopt::halt_requested) and report ConcurrentLimit: name the real cause.
+  if (cuopt::user_interrupt_requested(settings.user_interrupt) &&
+      solution.get_termination_status() == pdlp_termination_status_t::ConcurrentLimit) {
+    solution.set_termination_status(pdlp_termination_status_t::Interrupted);
+  }
+  if (solution.get_termination_status() == pdlp_termination_status_t::Interrupted) {
+    CUOPT_LOG_INFO("Solve interrupted by the user (interrupt flag)");
+  }
+  return solution;
+}
+
+template <typename i_t, typename f_t>
 optimization_problem_solution_t<i_t, f_t> solve_qcqp(
   optimization_problem_t<i_t, f_t>& op_problem,
   pdlp_solver_settings_t<i_t, f_t> const& settings,
@@ -2015,8 +2290,12 @@ optimization_problem_solution_t<i_t, f_t> solve_qcqp(
     // Create log stream for file logging and add it to default logger
     init_logger_t log(settings.log_file, settings.log_to_console);
     if (!is_cached_sequence_resolve(settings)) { print_version_info(); }
+    barrier::validate_barrier_tolerances(settings);
 
     // Init libraries before to not include it in solve time
+    if (!settings.inside_mip) {
+      cuopt::expect_gpu_context(op_problem.get_handle_ptr()->get_stream().get());
+    }
     init_handler(op_problem.get_handle_ptr());
 
     auto qcqp_timer = cuopt::timer_t(settings.time_limit);
@@ -2120,6 +2399,12 @@ optimization_problem_solution_t<i_t, f_t> solve_qcqp(
                    nan_val);
     }
 
+    // A solver that loses the context may still return a status, but no values
+    if (!settings.inside_mip) {
+      cuopt::expect_gpu_context(op_problem.get_handle_ptr()->get_stream().get());
+    }
+    reject_non_finite_point(solution, op_problem.get_handle_ptr()->get_stream(), !has_qc);
+
     if (settings.sol_file != "") {
       CUOPT_LOG_INFO("Writing solution to file %s", settings.sol_file.c_str());
       solution.write_to_sol_file(settings.sol_file, op_problem.get_handle_ptr()->get_stream());
@@ -2128,35 +2413,22 @@ optimization_problem_solution_t<i_t, f_t> solve_qcqp(
   } catch (const cuopt::logic_error& e) {
     CUOPT_LOG_ERROR("Error in solve_qcqp: %s", e.what());
     return optimization_problem_solution_t<i_t, f_t>{e, op_problem.get_handle_ptr()->get_stream()};
-  } catch (const std::bad_alloc& e) {
-    CUOPT_LOG_ERROR("Error in solve_qcqp: %s", e.what());
-    return optimization_problem_solution_t<i_t, f_t>{
-      cuopt::logic_error("Memory allocation failed", cuopt::error_type_t::RuntimeError),
-      op_problem.get_handle_ptr()->get_stream()};
+  } catch (const std::exception& e) {
+    const auto error = cuopt::gpu_failure(e, op_problem.get_handle_ptr()->get_stream().get());
+    if (!error) { throw; }
+    CUOPT_LOG_ERROR("Error in solve_qcqp: %s (%s)", error->what(), e.what());
+    return optimization_problem_solution_t<i_t, f_t>{*error,
+                                                     op_problem.get_handle_ptr()->get_stream()};
   }
 }
 
-// Map a "presolve concluded a terminal status" outcome to the corresponding
-// LP-solution object. Returns nullopt when presolve did not conclude
-// (i.e. produced a reduced problem to be solved). Used by both the single-GPU
+// True when presolve claims that the LP has no optimal solution. Shared by the single-GPU
 // (op_problem-driven) and multi-GPU (mps-driven) presolve paths.
-template <typename i_t, typename f_t>
-static std::optional<optimization_problem_solution_t<i_t, f_t>>
-terminal_solution_from_presolve_status(mip::third_party_presolve_status_t status,
-                                       cuda::stream_ref stream)
+static bool claims_no_optimum(mip::third_party_presolve_status_t status)
 {
-  switch (status) {
-    case mip::third_party_presolve_status_t::INFEASIBLE:
-      return optimization_problem_solution_t<i_t, f_t>(pdlp_termination_status_t::PrimalInfeasible,
-                                                       stream);
-    case mip::third_party_presolve_status_t::UNBNDORINFEAS:
-      return optimization_problem_solution_t<i_t, f_t>(
-        pdlp_termination_status_t::UnboundedOrInfeasible, stream);
-    case mip::third_party_presolve_status_t::UNBOUNDED:
-      return optimization_problem_solution_t<i_t, f_t>(pdlp_termination_status_t::DualInfeasible,
-                                                       stream);
-    default: return std::nullopt;
-  }
+  return status == mip::third_party_presolve_status_t::INFEASIBLE ||
+         status == mip::third_party_presolve_status_t::UNBNDORINFEAS ||
+         status == mip::third_party_presolve_status_t::UNBOUNDED;
 }
 
 // Wrap the "presolve completely solved the problem" outcome (reduced problem
@@ -2188,14 +2460,17 @@ static optimization_problem_solution_t<i_t, f_t> build_presolve_optimal_solution
   std::vector<pdlp_termination_status_t> status_vec{pdlp_termination_status_t::Optimal};
 
   CUOPT_LOG_INFO("Status: Optimal  Objective: %f", term_info.primal_objective);
-  return optimization_problem_solution_t<i_t, f_t>(primal_uv,
-                                                   dual_uv,
-                                                   rc_uv,
-                                                   objective_name,
-                                                   variable_names,
-                                                   row_names,
-                                                   std::move(term_vec),
-                                                   std::move(status_vec));
+  const auto stream = primal_uv.stream();
+  auto solution     = optimization_problem_solution_t<i_t, f_t>(primal_uv,
+                                                                dual_uv,
+                                                                rc_uv,
+                                                                objective_name,
+                                                                variable_names,
+                                                                row_names,
+                                                                std::move(term_vec),
+                                                                std::move(status_vec));
+  reject_non_finite_point(solution, stream);
+  return solution;
 }
 
 // A user's initial primal is often a previous PDLP solution, which (after postsolve) can sit
@@ -2240,6 +2515,134 @@ static void clip_initial_primal_to_bounds(const optimization_problem_t<i_t, f_t>
   }
 }
 
+// Copy of the LP without the coefficients at the level of rounding of their row, or nothing when
+// there are none. Presolve substitutes with such coefficients and can turn them into wrong
+// reductions. The caller's problem is not modified.
+template <typename i_t, typename f_t>
+static std::optional<optimization_problem_t<i_t, f_t>> without_roundoff_coefficients(
+  const optimization_problem_t<i_t, f_t>& op_problem, f_t feasibility_tol)
+{
+  auto stream  = op_problem.get_handle_ptr()->get_stream();
+  auto values  = cuopt::host_copy(op_problem.get_constraint_matrix_values(), stream);
+  auto indices = cuopt::host_copy(op_problem.get_constraint_matrix_indices(), stream);
+  auto offsets = cuopt::host_copy(op_problem.get_constraint_matrix_offsets(), stream);
+  const auto dropped =
+    drop_roundoff_coefficients<i_t, f_t>(offsets,
+                                         indices,
+                                         values,
+                                         op_problem.get_variable_lower_bounds_host(),
+                                         op_problem.get_variable_upper_bounds_host(),
+                                         feasibility_tol);
+  if (dropped.count == 0) { return std::nullopt; }
+  CUOPT_LOG_INFO("Dropped %zu matrix coefficients at rounding level of their row (largest %.2e)",
+                 dropped.count,
+                 static_cast<double>(dropped.largest));
+  std::optional<optimization_problem_t<i_t, f_t>> cleaned(std::in_place, op_problem);
+  cleaned->set_csr_constraint_matrix(values.data(),
+                                     static_cast<i_t>(values.size()),
+                                     indices.data(),
+                                     static_cast<i_t>(indices.size()),
+                                     offsets.data(),
+                                     static_cast<i_t>(offsets.size()));
+  op_problem.get_handle_ptr()->sync_stream();
+  return cleaned;
+}
+
+// Presolve can turn a feasible LP into an infeasible or unbounded one, by rounding or by a defect,
+// and a verdict of the solver on the presolved LP then does not hold for the original one. So the
+// original LP is solved without presolve, by solve_original(settings), and its answer counts. When
+// that ends in a numerical error or at a limit, a second method tries within what is left of the
+// time. When it is undecided too, nothing contradicts the claim: a claim of presolve is then the
+// answer, and the log says that it is not confirmed. A claim of the solver rests on tolerances, so
+// then the status of the original LP is the answer.
+template <typename i_t, typename f_t, typename solve_original_t>
+static optimization_problem_solution_t<i_t, f_t> confirm_on_original_lp(
+  const char* source,
+  const std::string& claim,
+  pdlp_termination_status_t claimed_status,
+  bool claim_of_presolve,
+  bool second_method,
+  pdlp_solver_settings_t<i_t, f_t> settings,
+  const timer_t& timer,
+  cuda::stream_ref stream,
+  solve_original_t&& solve_original)
+{
+  CUOPT_LOG_INFO(
+    "%s on the presolved LP: %s. Solving the original LP without presolve to confirm it",
+    source,
+    claim.c_str());
+  settings.presolver  = presolver_t::None;
+  settings.time_limit = std::max(f_t(timer.remaining_time()), f_t(0));
+  auto solution       = solve_original(settings);
+  auto check          = check_of_claim(claimed_status, solution.get_termination_status());
+  if (check == claim_check_t::Undecided && second_method && timer.remaining_time() > 0) {
+    settings.method = second_method_for_claim(settings.method);
+    CUOPT_LOG_INFO("Original LP without presolve: %s, which decides nothing. Solving it with %s",
+                   solution.get_termination_status_string().c_str(),
+                   method_to_string(settings.method).c_str());
+    settings.time_limit = std::max(f_t(timer.remaining_time()), f_t(0));
+    auto second         = solve_original(settings);
+    check               = check_of_claim(claimed_status, second.get_termination_status());
+    if (check != claim_check_t::Undecided) { solution = std::move(second); }
+  }
+  if (check == claim_check_t::Undecided && claim_of_presolve) {
+    CUOPT_LOG_WARN(
+      "%s says %s. This is NOT confirmed: the original LP without presolve ended with \"%s\"",
+      source,
+      claim.c_str(),
+      solution.get_termination_status_string().c_str());
+    optimization_problem_solution_t<i_t, f_t> unconfirmed(claimed_status, stream);
+    unconfirmed.set_solve_time(timer.elapsed_time());
+    return unconfirmed;
+  }
+  CUOPT_LOG_INFO("Original LP without presolve: %s (%s on the presolved LP: %s)",
+                 solution.get_termination_status_string().c_str(),
+                 source,
+                 claim.c_str());
+  return solution;
+}
+
+static pdlp_termination_status_t to_termination_status(mip::third_party_presolve_status_t status)
+{
+  switch (status) {
+    case mip::third_party_presolve_status_t::INFEASIBLE:
+      return pdlp_termination_status_t::PrimalInfeasible;
+    case mip::third_party_presolve_status_t::UNBOUNDED:
+      return pdlp_termination_status_t::DualInfeasible;
+    default: return pdlp_termination_status_t::UnboundedOrInfeasible;
+  }
+}
+
+static std::string to_string(mip::third_party_presolve_status_t status)
+{
+  switch (status) {
+    case mip::third_party_presolve_status_t::INFEASIBLE: return "infeasible";
+    case mip::third_party_presolve_status_t::UNBOUNDED: return "unbounded";
+    case mip::third_party_presolve_status_t::UNBNDORINFEAS: return "infeasible or unbounded";
+    default: return "other";
+  }
+}
+
+// True for the statuses that say that the LP has no optimal solution
+static bool claims_no_optimum(pdlp_termination_status_t status)
+{
+  return status == pdlp_termination_status_t::PrimalInfeasible ||
+         status == pdlp_termination_status_t::DualInfeasible ||
+         status == pdlp_termination_status_t::UnboundedOrInfeasible;
+}
+
+// The answer to a claim of presolve carries no values when there is no optimum. The solver leaves
+// zeros in that case, and a caller could take them for a point.
+template <typename i_t, typename f_t>
+static optimization_problem_solution_t<i_t, f_t> without_values_if_no_optimum(
+  optimization_problem_solution_t<i_t, f_t>&& solution, cuda::stream_ref stream)
+{
+  if (!claims_no_optimum(solution.get_termination_status())) { return std::move(solution); }
+  optimization_problem_solution_t<i_t, f_t> status_only(solution.get_termination_status(), stream);
+  status_only.set_solve_time(solution.get_solve_time());
+  return status_only;
+}
+
 template <typename i_t, typename f_t>
 optimization_problem_solution_t<i_t, f_t> solve_lp(
   optimization_problem_t<i_t, f_t>& op_problem,
@@ -2256,6 +2659,7 @@ optimization_problem_solution_t<i_t, f_t> solve_lp(
     pdlp_solver_settings_t<i_t, f_t> settings(settings_const);
     // Create log stream for file logging and add it to default logger
     init_logger_t log(settings.log_file, settings.log_to_console);
+    barrier::validate_barrier_tolerances(settings);
 
     if (!settings_const.inside_mip && !is_cached_sequence_resolve(settings_const)) {
       print_version_info();
@@ -2263,6 +2667,9 @@ optimization_problem_solution_t<i_t, f_t> solve_lp(
 
     // Init libraries before to not include it in solve time
     // This needs to be called before pdlp is initialized
+    if (!settings.inside_mip) {
+      cuopt::expect_gpu_context(op_problem.get_handle_ptr()->get_stream().get());
+    }
     init_handler(op_problem.get_handle_ptr());
 
     raft::common::nvtx::range fun_scope("Running solver");
@@ -2305,6 +2712,33 @@ optimization_problem_solution_t<i_t, f_t> solve_lp(
     validate_new_bounds(op_problem, settings);
 
     auto lp_timer = cuopt::timer_t(settings.time_limit);
+
+    // The cached barrier keeps the caller's sparsity pattern between solves
+    if (!settings_const.inside_mip && single_problem && !is_batch_mode &&
+        !settings.sequence_solve) {
+      if (auto cleaned = without_roundoff_coefficients<i_t, f_t>(
+            op_problem, settings.tolerances.absolute_primal_tolerance)) {
+        return solve_lp(*cleaned, settings_const, false, use_pdlp_solver_mode, is_batch_mode);
+      }
+    }
+
+    auto confirm = [&](const char* source,
+                       const std::string& claim,
+                       pdlp_termination_status_t claimed_status,
+                       bool claim_of_presolve) {
+      return confirm_on_original_lp<i_t, f_t>(
+        source,
+        claim,
+        claimed_status,
+        claim_of_presolve,
+        !is_batch_mode,
+        settings_const,
+        lp_timer,
+        op_problem.get_handle_ptr()->get_stream(),
+        [&](const auto& unreduced) {
+          return solve_lp(op_problem, unreduced, false, use_pdlp_solver_mode, is_batch_mode);
+        });
+    };
     std::optional<mip::problem_t<i_t, f_t>> problem;
     // handle default presolve
     if (settings.presolver == presolver_t::Default) {
@@ -2376,9 +2810,12 @@ optimization_problem_solution_t<i_t, f_t> solve_lp(
         settings.tolerances.absolute_primal_tolerance,
         settings.tolerances.relative_primal_tolerance,
         presolve_time_limit);
-      if (auto terminal = terminal_solution_from_presolve_status<i_t, f_t>(
-            result->status, op_problem.get_handle_ptr()->get_stream())) {
-        return std::move(*terminal);
+      if (claims_no_optimum(result->status)) {
+        return without_values_if_no_optimum(confirm("Presolve",
+                                                    to_string(result->status),
+                                                    to_termination_status(result->status),
+                                                    true),
+                                            op_problem.get_handle_ptr()->get_stream());
       }
 
       // Handle case where presolve completely solved the problem (reduced to 0 rows/cols)
@@ -2476,6 +2913,17 @@ optimization_problem_solution_t<i_t, f_t> solve_lp(
     if (use_pdlp_solver_mode) { set_pdlp_solver_mode(settings); }
 
     auto solution = solve_lp_with_method(*problem, settings, lp_timer, is_batch_mode);
+    // A solver that loses the context may still return a status, but no values
+    if (!settings.inside_mip) {
+      cuopt::expect_gpu_context(op_problem.get_handle_ptr()->get_stream().get());
+    }
+
+    if (run_presolve && single_problem && claims_no_optimum(solution.get_termination_status())) {
+      return confirm("Solver",
+                     solution.get_termination_status_string(),
+                     solution.get_termination_status(),
+                     false);
+    }
 
     if (run_presolve) {
       auto primal_solution = cuopt::device_copy(solution.get_primal_solution(),
@@ -2512,6 +2960,8 @@ optimization_problem_solution_t<i_t, f_t> solve_lp(
                                                   std::move(status_vec));
     }
 
+    reject_non_finite_point(solution, op_problem.get_handle_ptr()->get_stream());
+
     if (settings.sol_file != "") {
       CUOPT_LOG_INFO("Writing solution to file %s", settings.sol_file.c_str());
       solution.write_to_sol_file(settings.sol_file, op_problem.get_handle_ptr()->get_stream());
@@ -2521,11 +2971,12 @@ optimization_problem_solution_t<i_t, f_t> solve_lp(
   } catch (const cuopt::logic_error& e) {
     CUOPT_LOG_ERROR("Error in solve_lp: %s", e.what());
     return optimization_problem_solution_t<i_t, f_t>{e, op_problem.get_handle_ptr()->get_stream()};
-  } catch (const std::bad_alloc& e) {
-    CUOPT_LOG_ERROR("Error in solve_lp: %s", e.what());
-    return optimization_problem_solution_t<i_t, f_t>{
-      cuopt::logic_error("Memory allocation failed", cuopt::error_type_t::RuntimeError),
-      op_problem.get_handle_ptr()->get_stream()};
+  } catch (const std::exception& e) {
+    const auto error = cuopt::gpu_failure(e, op_problem.get_handle_ptr()->get_stream().get());
+    if (!error) { throw; }
+    CUOPT_LOG_ERROR("Error in solve_lp: %s (%s)", error->what(), e.what());
+    return optimization_problem_solution_t<i_t, f_t>{*error,
+                                                     op_problem.get_handle_ptr()->get_stream()};
   }
 }
 
@@ -2749,6 +3200,12 @@ optimization_problem_solution_t<i_t, f_t> solve_lp(
     return solve_lp_distributed_from_mps(
       handle_ptr, mps_data_model, settings, use_pdlp_solver_mode);
   }
+  try {
+    cuopt::expect_gpu_context(handle_ptr->get_stream().get());
+  } catch (const cuopt::logic_error& e) {
+    CUOPT_LOG_ERROR("Error in solve_lp: %s", e.what());
+    return optimization_problem_solution_t<i_t, f_t>{e, handle_ptr->get_stream()};
+  }
   auto op_problem = mps_data_model_to_optimization_problem(handle_ptr, mps_data_model);
   return solve_lp(op_problem, settings, problem_checking, use_pdlp_solver_mode, false);
 }
@@ -2871,6 +3328,26 @@ optimization_problem_solution_t<i_t, f_t> solve_lp_distributed_from_mps(
     }
     const bool run_presolve = settings_resolved.presolver != presolver_t::None;
 
+    // Distributed solves have no second method
+    auto confirm = [&](const char* source,
+                       const std::string& claim,
+                       pdlp_termination_status_t claimed_status,
+                       bool claim_of_presolve) {
+      return confirm_on_original_lp<i_t, f_t>(
+        source,
+        claim,
+        claimed_status,
+        claim_of_presolve,
+        false,
+        settings,
+        lp_timer,
+        handle_ptr->get_stream(),
+        [&](const auto& unreduced) {
+          return solve_lp_distributed_from_mps(
+            handle_ptr, mps_data_model, unreduced, use_pdlp_solver_mode);
+        });
+    };
+
     std::unique_ptr<mip::third_party_presolve_t<i_t, f_t>> presolver_ptr;
     std::optional<mip::third_party_presolve_host_result_t<i_t, f_t>> host_res;
     [[maybe_unused]] double presolve_time = 0.0;
@@ -2890,9 +3367,12 @@ optimization_problem_solution_t<i_t, f_t> solve_lp_distributed_from_mps(
         settings_resolved.tolerances.relative_primal_tolerance,
         presolve_time_limit);
 
-      if (auto terminal = terminal_solution_from_presolve_status<i_t, f_t>(
-            host_res->status, handle_ptr->get_stream())) {
-        return std::move(*terminal);
+      if (claims_no_optimum(host_res->status)) {
+        return without_values_if_no_optimum(confirm("Presolve",
+                                                    to_string(host_res->status),
+                                                    to_termination_status(host_res->status),
+                                                    true),
+                                            handle_ptr->get_stream());
       }
 
       // Presolve completely solved the problem.
@@ -2958,6 +3438,13 @@ optimization_problem_solution_t<i_t, f_t> solve_lp_distributed_from_mps(
 
     auto sol = solver.run_solver(lp_timer);
 
+    if (run_presolve && claims_no_optimum(sol.get_termination_status())) {
+      return confirm("Solver",
+                     sol.get_termination_status_string(),
+                     sol.get_termination_status(),
+                     false);
+    }
+
     // Maximization post-processing (matches run_pdlp):
     // PDLP internally solves the negated objective, so flip dual / reduced
     // cost signs on the gathered solution before returning.
@@ -3010,6 +3497,8 @@ optimization_problem_solution_t<i_t, f_t> solve_lp_distributed_from_mps(
                    sol.get_additional_termination_information().number_of_steps_taken,
                    sol.get_solve_time());
 
+    reject_non_finite_point(sol, handle_ptr->get_stream());
+
     if (settings_resolved.sol_file != "") {
       CUOPT_LOG_INFO("Writing solution to file %s", settings_resolved.sol_file.c_str());
       sol.write_to_sol_file(settings_resolved.sol_file, handle_ptr->get_stream());
@@ -3019,11 +3508,11 @@ optimization_problem_solution_t<i_t, f_t> solve_lp_distributed_from_mps(
   } catch (const cuopt::logic_error& e) {
     CUOPT_LOG_ERROR("Error in solve_lp_distributed_from_mps: %s", e.what());
     return optimization_problem_solution_t<i_t, f_t>{e, handle_ptr->get_stream()};
-  } catch (const std::bad_alloc& e) {
-    CUOPT_LOG_ERROR("Error in solve_lp_distributed_from_mps: %s", e.what());
-    return optimization_problem_solution_t<i_t, f_t>{
-      cuopt::logic_error("Memory allocation failed", cuopt::error_type_t::RuntimeError),
-      handle_ptr->get_stream()};
+  } catch (const std::exception& e) {
+    const auto error = cuopt::gpu_failure(e, handle_ptr->get_stream().get());
+    if (!error) { throw; }
+    CUOPT_LOG_ERROR("Error in solve_lp_distributed_from_mps: %s (%s)", error->what(), e.what());
+    return optimization_problem_solution_t<i_t, f_t>{*error, handle_ptr->get_stream()};
   }
 }
 
@@ -3039,6 +3528,7 @@ std::unique_ptr<lp_solution_interface_t<i_t, f_t>> solve_lp(
   bool use_pdlp_solver_mode,
   bool is_batch_mode)
 {
+  cuopt::expect_gpu_context(cudaStreamPerThread);
   // Create CUDA resources for the conversion
   rmm::cuda_stream stream;
   raft::handle_t handle(stream);
@@ -3203,6 +3693,7 @@ INSTANTIATE(float)
 
 #if MIP_INSTANTIATE_DOUBLE
 INSTANTIATE(double)
+template class background_barrier_t<int, double>;
 #endif
 
 // third_party_presolve_t<int, float> (in mip_heuristics/presolve/) is built

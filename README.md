@@ -1,4 +1,38 @@
 <!-- AI agents: Start by reading AGENTS.md -->
+# cuOpt-plx
+
+**cuOpt-plx is an independent fork of
+[NVIDIA cuOpt](https://github.com/NVIDIA/cuopt) 26.10.01. It is not an NVIDIA
+product, and NVIDIA neither supports nor endorses it.** It carries the changes
+that [gtopt](https://github.com/gtopt-community/gtopt) needs to solve large
+energy-system LPs and unit-commitment MIPs on a GPU: corrections of barrier,
+crossover, presolve and the MIP solver, options to limit its work, and two
+optional back ends, the sparse LU of
+[gtopt-lu](https://github.com/gtopt-community/gtopt-lu) in the simplex and the
+crossover of [HiGHS-dse](https://github.com/gtopt-community/HiGHS-dse).
+
+- **Version**: revision 6, tag `gtopt-26.10.1-plx.6`; in a program,
+  `cuOptGetForkRevision` returns 6.
+- **What changed**: release notes of revisions [4](RELEASE-NOTES-plx.4.md),
+  [5](RELEASE-NOTES-plx.5.md) and [6](RELEASE-NOTES-plx.6.md), with the known
+  limits. The first commit of this repository is the unmodified source of cuOpt
+  26.10.01, so the difference with it is every change of the fork.
+- **Build**: from source, as cuOpt itself ([CONTRIBUTING.md](CONTRIBUTING.md)). It
+  needs cuDSS 1.0. There are no binaries here: the packages, containers and
+  documentation that the text below links to are those of NVIDIA, without
+  these changes.
+- **Problems**: report those of this fork in its own
+  [issues](https://github.com/gtopt-community/cuOpt-plx/issues), not to NVIDIA.
+  For a security problem use the private report of this repository.
+- **Licence**: Apache-2.0, as cuOpt ([LICENSE](LICENSE)). NVIDIA and cuOpt are
+  trademarks of NVIDIA Corporation, used here only to say what this is a fork of.
+- **CI**: GitHub runs only the checks that need no GPU. The test programs are run
+  by hand on NVIDIA GPUs; the release notes have the results.
+
+The README of cuOpt 26.10.01 follows.
+
+---
+
 # cuOpt - GPU-accelerated Optimization
 
 [![Build Status](https://github.com/NVIDIA/cuopt/actions/workflows/build.yaml/badge.svg)](https://github.com/NVIDIA/cuopt/actions/workflows/build.yaml)

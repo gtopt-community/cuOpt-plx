@@ -8,6 +8,7 @@
 #include <dual_simplex/basis_solves.hpp>
 #include <dual_simplex/basis_updates.hpp>
 #include <dual_simplex/bound_flipping_ratio_test.hpp>
+#include <dual_simplex/dual_residual_tolerance.hpp>
 #include <dual_simplex/initial_basis.hpp>
 #include <dual_simplex/phase1.hpp>
 #include <dual_simplex/phase2.hpp>
@@ -16,6 +17,7 @@
 #include <dual_simplex/solve.hpp>
 #include <linear_algebra/sparse_matrix.hpp>
 #include <math_optimization/tic_toc.hpp>
+#include <utilities/user_interrupt.hpp>
 
 #include <utilities/scope_guard.hpp>
 #include <utilities/timing_utils.hpp>
@@ -23,6 +25,8 @@
 #include <utilities/work_limit_context.hpp>
 
 #include <raft/core/nvtx.hpp>
+
+#include <limits>
 
 // #define PHASE2_NVTX_RANGES
 
@@ -462,6 +466,44 @@ void initial_perturbation(const lp_problem_t<i_t, f_t>& lp,
   f_t max_abs_obj_coeff = 0.0;
   for (i_t j = 0; j < n; ++j) {
     max_abs_obj_coeff = std::max(max_abs_obj_coeff, std::abs(lp.objective[j]));
+  }
+
+  if (settings.relative_cost_perturbation) {
+    // Scale-aware perturbation: each shift is relative to its own cost,
+    // (1 + r) * base * |c_j|, plus a roundoff floor c * eps * max|c|
+    // (c = 1e3) so zero-cost columns still separate. The dampened absolute
+    // form below gives a cost of 1e-7 a shift of up to ~1e-3 when other
+    // costs reach 1e7, which the clean-up then fails to remove.
+    const f_t rel_base = strongly_degenerate ? 1e-5 : 5e-7;
+    const f_t floor    = 1e3 * std::numeric_limits<f_t>::epsilon() * max_abs_obj_coeff;
+    objective.resize(n);
+    f_t sum_perturb = 0.0;
+    i_t num_perturb = 0;
+    random_t<i_t, f_t> random(settings.random_seed);
+    for (i_t j = 0; j < n; ++j) {
+      const f_t obj = objective[j] = lp.objective[j];
+      const f_t lower              = lp.lower[j];
+      const f_t upper              = lp.upper[j];
+      if (lower == upper || (lower == -inf && upper == inf)) { continue; }
+      const f_t rand_val = random.random();
+      const f_t perturb  = (1.0 + rand_val) * (rel_base * std::abs(obj) + floor);
+      if (vstatus[j] == variable_status_t::BASIC) { continue; }
+      if (vstatus[j] == variable_status_t::NONBASIC_LOWER ||
+          vstatus[j] == variable_status_t::NONBASIC_FIXED) {
+        objective[j] = obj + perturb;
+      } else if (vstatus[j] == variable_status_t::NONBASIC_UPPER) {
+        objective[j] = obj - perturb;
+      } else {
+        continue;
+      }
+      sum_perturb += perturb;
+      num_perturb++;
+    }
+    settings.log.printf("Applied relative perturbation of %e to %d/%d objective coefficients\n",
+                        sum_perturb,
+                        num_perturb,
+                        n);
+    return;
   }
 
   // Dampen large costs
@@ -962,14 +1004,16 @@ i_t steepest_edge_pricing_with_infeasibilities(const lp_problem_t<i_t, f_t>& lp,
                                                i_t& direction,
                                                i_t& basic_leaving,
                                                f_t& max_val,
-                                               f_t& work_estimate)
+                                               f_t& work_estimate,
+                                               const std::vector<char>& row_rejected)
 {
   max_val           = 0.0;
   i_t leaving_index = -1;
   const i_t nz      = infeasibility_indices.size();
   i_t max_count     = 0;
   for (i_t k = 0; k < nz; ++k) {
-    const i_t j              = infeasibility_indices[k];
+    const i_t j = infeasibility_indices[k];
+    if (row_rejected[j]) { continue; }
     const f_t squared_infeas = squared_infeasibilities[j];
     const f_t val            = squared_infeas / dy_steepest_edge[j];
     if (val > max_val || (val == max_val && j > leaving_index)) {
@@ -1104,6 +1148,7 @@ i_t phase2_pricing(const lp_problem_t<i_t, f_t>& lp,
 
 template <typename i_t, typename f_t>
 f_t first_stage_harris(const lp_problem_t<i_t, f_t>& lp,
+                       const simplex_solver_settings_t<i_t, f_t>& settings,
                        const std::vector<variable_status_t>& vstatus,
                        const std::vector<i_t>& nonbasic_list,
                        std::vector<f_t>& z,
@@ -1112,7 +1157,7 @@ f_t first_stage_harris(const lp_problem_t<i_t, f_t>& lp,
   const i_t n             = lp.num_cols;
   const i_t m             = lp.num_rows;
   constexpr f_t pivot_tol = 1e-7;
-  constexpr f_t dual_tol  = 1e-7;
+  const f_t dual_tol      = std::min(f_t(1e-7), settings.dual_tol);
   f_t min_val             = inf;
   f_t step_length         = -inf;
 
@@ -1432,9 +1477,7 @@ i_t initialize_steepest_edge_norms(const lp_problem_t<i_t, f_t>& lp,
       settings.log.printf("Initialized %d of %d steepest edge norms in %.2fs\n", k, m, now);
     }
     if (toc(start_time) > settings.time_limit) { return -1; }
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-      return CONCURRENT_HALT_RETURN;
-    }
+    if (cuopt::halt_requested(settings)) { return CONCURRENT_HALT_RETURN; }
   }
   work_estimate += 7 * m;
   return 0;
@@ -2079,6 +2122,60 @@ bool recover_dual_feasibility_after_repair(const lp_problem_t<i_t, f_t>& lp,
   work_estimate += 8 * lp.num_cols;
   // The caller must rebuild x and its infeasibilities after these bound changes.
   return after <= settings.dual_tol;
+}
+
+// Recompute y = B^{-T} c_B and z = c - A'y from a fresh factorization.
+// The duals are otherwise only updated incrementally, and on ill-conditioned bases
+// the accumulated error lets the dual simplex continue from a dual infeasible point
+// (the dual objective then stops being monotone). Any dual infeasibility that the
+// recomputation exposes is removed by flipping a boxed variable to its other bound
+// or, for the other variables, by shifting the (already perturbed) cost so that
+// z_j = 0; the shifts are removed with the perturbation. Returns the number of
+// flipped variables (the caller must then recompute x).
+template <typename i_t, typename f_t>
+i_t refresh_duals_after_refactor(const lp_problem_t<i_t, f_t>& lp,
+                                 const simplex_solver_settings_t<i_t, f_t>& settings,
+                                 basis_update_mpf_t<i_t, f_t>& ft,
+                                 const std::vector<i_t>& basic_list,
+                                 const std::vector<i_t>& nonbasic_list,
+                                 std::vector<variable_status_t>& vstatus,
+                                 std::vector<f_t>& objective,
+                                 std::vector<f_t>& cB,
+                                 std::vector<f_t>& y,
+                                 std::vector<f_t>& z,
+                                 f_t& work_estimate)
+{
+  for (i_t k = 0; k < lp.num_rows; ++k) {
+    cB[k] = objective[basic_list[k]];
+  }
+  work_estimate += 3 * lp.num_rows;
+  ft.b_transpose_solve(cB, y);
+  compute_reduced_costs(objective, lp.A, y, basic_list, nonbasic_list, z, work_estimate);
+  i_t num_flipped = 0;
+  for (i_t j : nonbasic_list) {
+    const bool boxed =
+      std::isfinite(lp.lower[j]) && std::isfinite(lp.upper[j]) && lp.lower[j] != lp.upper[j];
+    bool infeasible = false;
+    if (vstatus[j] == variable_status_t::NONBASIC_LOWER && z[j] < -settings.dual_tol) {
+      infeasible = true;
+      if (boxed) { vstatus[j] = variable_status_t::NONBASIC_UPPER; }
+    } else if (vstatus[j] == variable_status_t::NONBASIC_UPPER && z[j] > settings.dual_tol) {
+      infeasible = true;
+      if (boxed) { vstatus[j] = variable_status_t::NONBASIC_LOWER; }
+    } else if (vstatus[j] == variable_status_t::NONBASIC_FREE &&
+               std::abs(z[j]) > settings.dual_tol) {
+      infeasible = true;
+    }
+    if (!infeasible) { continue; }
+    if (boxed && vstatus[j] != variable_status_t::NONBASIC_FREE) {
+      num_flipped++;
+    } else {
+      objective[j] -= z[j];
+      z[j] = 0.0;
+    }
+  }
+  work_estimate += 5 * nonbasic_list.size();
+  return num_flipped;
 }
 
 template <typename i_t, typename f_t>
@@ -2804,7 +2901,9 @@ dual_status_t run_primal_cleanup(const lp_problem_t<i_t, f_t>& lp,
     work_estimate += 4.0 * lp.A.nnz() + 3 * lp.num_rows + 4 * lp.num_cols;
     bool is_optimal = primal_infeas <= 10.0 * settings.primal_tol &&
                       dual_infeas <= 10.0 * settings.dual_tol &&
-                      primal_residual <= settings.primal_tol && dual_residual <= settings.dual_tol;
+                      primal_residual <= settings.primal_tol &&
+                      dual_residual_within_tolerance<i_t, f_t>(
+                        lp.A, lp.objective, sol.y, sol.z, dual_residual, settings.dual_tol);
     for (const i_t j : basic_list) {
       is_optimal = is_optimal && std::abs(sol.z[j]) <= settings.dual_tol;
     }
@@ -3342,9 +3441,7 @@ static dual_status_t dual_phase2_with_advanced_basis(
                         vector_norm2<i_t, f_t>(delta_y_steepest_edge));
   }
 
-  if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-    return dual_status_t::CONCURRENT_LIMIT;
-  }
+  if (cuopt::halt_requested(settings)) { return dual_status_t::CONCURRENT_LIMIT; }
 
   if (phase == 2) {
     settings.log.printf(" Iter     Objective           Num Inf.  Sum Inf.     Perturb  Time\n");
@@ -3396,9 +3493,7 @@ static dual_status_t dual_phase2_with_advanced_basis(
   csr_matrix_t<i_t, f_t> Arow(1, 1, 0);
   lp.A.to_compressed_row(Arow);
   phase2_work_estimate += 2 * lp.A.col_start[lp.A.n];
-  if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-    return dual_status_t::CONCURRENT_LIMIT;
-  }
+  if (cuopt::halt_requested(settings)) { return dual_status_t::CONCURRENT_LIMIT; }
 
   std::vector<i_t> nonbasic_end(m);
   std::vector<i_t> row_mark;
@@ -3406,9 +3501,7 @@ static dual_status_t dual_phase2_with_advanced_basis(
   compute_initial_nonbasic_end(basic_mark, Arow, nonbasic_end);
   phase2_work_estimate += lp.A.col_start[lp.A.n];
 
-  if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-    return dual_status_t::CONCURRENT_LIMIT;
-  }
+  if (cuopt::halt_requested(settings)) { return dual_status_t::CONCURRENT_LIMIT; }
 
   f_t obj         = compute_objective(lp, x);
   f_t sum_perturb = phase2::amount_of_perturbation(lp, objective);
@@ -3420,7 +3513,7 @@ static dual_status_t dual_phase2_with_advanced_basis(
   i_t dense_delta_z         = 0;
   i_t num_refactors         = 0;
   f_t delta_y_nz_percentage = 0.0;
-  phase2::phase2_timers_t<i_t, f_t> timers(false);
+  phase2::phase2_timers_t<i_t, f_t> timers(settings.inside_mip == 0);
 
   // Sparse vectors for main loop (declared outside loop for instrumentation)
   sparse_vector_t<i_t, f_t> delta_y_sparse(m, 0);
@@ -3465,6 +3558,19 @@ static dual_status_t dual_phase2_with_advanced_basis(
     phase2_work_estimate += 3 * n;
   }
 
+  // Leaving rows rejected because their pivot was too small (cleared at refactorization)
+  std::vector<char> row_rejected(n, 0);
+  std::vector<i_t> rejected_rows;
+  i_t consecutive_rejections               = 0;
+  i_t num_rejections                       = 0;
+  constexpr i_t max_consecutive_rejections = 50;
+  auto clear_rejected_rows                 = [&]() {
+    for (const i_t j : rejected_rows) {
+      row_rejected[j] = 0;
+    }
+    rejected_rows.clear();
+  };
+
   while (iter < iter_limit) {
     PHASE2_NVTX_RANGE("DualSimplex::phase2_main_loop");
 
@@ -3487,7 +3593,8 @@ static dual_status_t dual_phase2_with_advanced_basis(
                                                                            direction,
                                                                            basic_leaving_index,
                                                                            max_val,
-                                                                           phase2_work_estimate);
+                                                                           phase2_work_estimate,
+                                                                           row_rejected);
       } else {
         // Max infeasibility pricing
         leaving_index = phase2::phase2_pricing(
@@ -3496,8 +3603,11 @@ static dual_status_t dual_phase2_with_advanced_basis(
     }
     timers.pricing_time += timers.stop_timer(phase2_work_estimate + ft.work_estimate());
     if (toc(start_time) > settings.time_limit) { return dual_status_t::TIME_LIMIT; }
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-      return dual_status_t::CONCURRENT_LIMIT;
+    if (cuopt::halt_requested(settings)) { return dual_status_t::CONCURRENT_LIMIT; }
+    if (leaving_index == -1 && !rejected_rows.empty()) {
+      // Only rejected rows are left: make them eligible again.
+      clear_rejected_rows();
+      continue;
     }
     if (leaving_index == -1) {
 #ifdef CHECK_BASIS_UPDATE
@@ -3748,9 +3858,7 @@ static dual_status_t dual_phase2_with_advanced_basis(
 
     if (toc(start_time) > settings.time_limit) { return dual_status_t::TIME_LIMIT; }
 
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-      return dual_status_t::CONCURRENT_LIMIT;
-    }
+    if (cuopt::halt_requested(settings)) { return dual_status_t::CONCURRENT_LIMIT; }
 
     // BTran
     // BT*delta_y = -delta_zB = -sigma*ei
@@ -3766,9 +3874,7 @@ static dual_status_t dual_phase2_with_advanced_basis(
     solve_work += (ft.work_estimate() - btran_start_work);
 
     if (toc(start_time) > settings.time_limit) { return dual_status_t::TIME_LIMIT; }
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-      return dual_status_t::CONCURRENT_LIMIT;
-    }
+    if (cuopt::halt_requested(settings)) { return dual_status_t::CONCURRENT_LIMIT; }
 
     const f_t steepest_edge_norm_check = delta_y_sparse.norm2_squared();
     phase2_work_estimate += 2 * delta_y_sparse.i.size();
@@ -3827,9 +3933,7 @@ static dual_status_t dual_phase2_with_advanced_basis(
       }
     }
     timers.delta_z_time += timers.stop_timer(phase2_work_estimate + ft.work_estimate());
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-      return dual_status_t::CONCURRENT_LIMIT;
-    }
+    if (cuopt::halt_requested(settings)) { return dual_status_t::CONCURRENT_LIMIT; }
 
 #ifdef COMPUTE_DUAL_RESIDUAL
     std::vector<f_t> dual_residual;
@@ -3853,8 +3957,9 @@ static dual_status_t dual_phase2_with_advanced_basis(
     {
       PHASE2_NVTX_RANGE("DualSimplex::ratio_test");
       if (harris_ratio) {
-        f_t max_step_length = phase2::first_stage_harris(lp, vstatus, nonbasic_list, z, delta_z);
-        entering_index      = phase2::second_stage_harris(lp,
+        f_t max_step_length =
+          phase2::first_stage_harris(lp, settings, vstatus, nonbasic_list, z, delta_z);
+        entering_index = phase2::second_stage_harris(lp,
                                                      vstatus,
                                                      nonbasic_list,
                                                      z,
@@ -3898,6 +4003,28 @@ static dual_status_t dual_phase2_with_advanced_basis(
     }
     if (entering_index == RATIO_TEST_TIME_LIMIT) { return dual_status_t::TIME_LIMIT; }
     if (entering_index == CONCURRENT_HALT_RETURN) { return dual_status_t::CONCURRENT_LIMIT; }
+    if (entering_index >= 0 && settings.dual_pivot_reject_tol > 0.0 &&
+        consecutive_rejections < max_consecutive_rejections) {
+      // A tiny pivot relative to the pivot row makes the next basis ill-conditioned:
+      // the basic primal values then grow without bound and the incrementally updated
+      // duals drift. Reject the leaving row until the next refactorization instead.
+      const f_t alpha = std::abs(delta_z[entering_index]);
+      f_t row_max     = 0.0;
+      for (const i_t j : delta_z_indices) {
+        row_max = std::max(row_max, std::abs(delta_z[j]));
+      }
+      phase2_work_estimate += delta_z_indices.size();
+      if (alpha < settings.dual_pivot_reject_tol * std::max(f_t(1), row_max)) {
+        row_rejected[leaving_index] = 1;
+        rejected_rows.push_back(leaving_index);
+        consecutive_rejections++;
+        num_rejections++;
+        phase2::clear_delta_z(
+          entering_index, leaving_index, delta_z_mark, delta_z_indices, delta_z);
+        continue;
+      }
+    }
+    if (entering_index >= 0) { consecutive_rejections = 0; }
     if (entering_index == RATIO_TEST_NO_ENTERING_VARIABLE) {
       // While solving the (possibly) perturbed problem, we were unable to find an entering
       // variable. We need to check if this implies the original problem is primal infeasible. Note
@@ -3953,7 +4080,9 @@ static dual_status_t dual_phase2_with_advanced_basis(
       settings.log.printf("Primal infeasibility %e\n", primal_inf);
       settings.log.printf("Updates %d\n", ft.num_updates());
       settings.log.printf("Steepest edge %e\n", max_val);
-      if (dual_infeas <= settings.dual_tol && dual_res_norm <= settings.dual_tol) {
+      if (dual_infeas <= settings.dual_tol &&
+          dual_residual_within_tolerance<i_t, f_t>(
+            lp.A, objective, y, z, dual_res_norm, settings.dual_tol)) {
         return dual_status_t::DUAL_UNBOUNDED;
       } else {
         settings.log.printf(
@@ -4052,9 +4181,7 @@ static dual_status_t dual_phase2_with_advanced_basis(
     }
     solve_work += (ft.work_estimate() - ftran_start_work);
     timers.ftran_time += timers.stop_timer(phase2_work_estimate + ft.work_estimate());
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-      return dual_status_t::CONCURRENT_LIMIT;
-    }
+    if (cuopt::halt_requested(settings)) { return dual_status_t::CONCURRENT_LIMIT; }
 
 #ifdef CHECK_PRIMAL_STEP
     std::vector<f_t> residual(m);
@@ -4088,9 +4215,7 @@ static dual_status_t dual_phase2_with_advanced_basis(
     timers.se_norms_time += timers.stop_timer(phase2_work_estimate + ft.work_estimate());
     solve_work += (ft.work_estimate() - se_norms_start_work);
 
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-      return dual_status_t::CONCURRENT_LIMIT;
-    }
+    if (cuopt::halt_requested(settings)) { return dual_status_t::CONCURRENT_LIMIT; }
 
     timers.start_timer(phase2_work_estimate + ft.work_estimate());
     // x <- x + delta_x
@@ -4220,9 +4345,14 @@ static dual_status_t dual_phase2_with_advanced_basis(
     {
       PHASE2_NVTX_RANGE("DualSimplex::basis_update");
       iterations_since_refactor++;
-      bool should_refactor =
-        (ft.num_updates() > settings.refactor_frequency && solve_work > refactor_work) ||
-        (ft.num_updates() > 10 * settings.refactor_frequency);
+      // gtlu backend with gtlu_refactor_growth = w > 0: refactor when the
+      // updates' growth work reaches w * factor work (HiGHS-dse's rule);
+      // otherwise cuOpt's own clock. The 10x update cap stays in both.
+      const bool gtlu_clock = ft.gtlu_active() && settings.gtlu_refactor_growth > 0;
+      bool should_refactor  = (gtlu_clock ? ft.gtlu_refactor_due(settings.gtlu_refactor_growth)
+                                          : (ft.num_updates() > settings.refactor_frequency &&
+                                            solve_work > refactor_work)) ||
+                             (ft.num_updates() > 10 * settings.refactor_frequency);
       // settings.log.printf("Solve work %e refactor work %e iterations since refactor %d\n",
       // solve_work, refactor_work, iterations_since_refactor);
       if (!should_refactor) {
@@ -4326,6 +4456,26 @@ static dual_status_t dual_phase2_with_advanced_basis(
           obj = compute_objective(lp, x);
           phase2_work_estimate += 2 * n;
         }
+        clear_rejected_rows();
+        if (!did_basis_repair) {
+          const i_t num_flipped = phase2::refresh_duals_after_refactor(lp,
+                                                                       settings,
+                                                                       ft,
+                                                                       basic_list,
+                                                                       nonbasic_list,
+                                                                       vstatus,
+                                                                       objective,
+                                                                       c_basic,
+                                                                       y,
+                                                                       z,
+                                                                       phase2_work_estimate);
+          if (num_flipped > 0) {
+            phase2::compute_primal_solution_from_basis(
+              lp, ft, basic_list, nonbasic_list, vstatus, x, xB_workspace, phase2_work_estimate);
+            obj = compute_objective(lp, x);
+            phase2_work_estimate += 2 * n;
+          }
+        }
         primal_infeasibility_squared =
           phase2::compute_initial_primal_infeasibilities(lp,
                                                          settings,
@@ -4380,7 +4530,15 @@ static dual_status_t dual_phase2_with_advanced_basis(
 
     if ((iter - start_iter) < settings.first_iteration_log ||
         (iter % settings.iteration_log_frequency) == 0) {
-      const f_t user_obj = compute_user_objective(lp, obj);
+      // Log the dual objective, i.e. the objective at x with the (perturbed) costs the dual
+      // simplex works with. It is monotone; c'x with the original costs is not while x is
+      // primal infeasible, and swings by orders of magnitude when the basic values are large.
+      f_t dual_obj = 0.0;
+      for (i_t j = 0; j < n; ++j) {
+        dual_obj += objective[j] * x[j];
+      }
+      phase2_work_estimate += 2 * n;
+      const f_t user_obj = compute_user_objective(lp, dual_obj);
       if (phase == 1 && iter == 1) {
         settings.log.printf(" Iter     Objective           Num Inf.  Sum Inf.     Perturb  Time\n");
       }
@@ -4391,6 +4549,9 @@ static dual_status_t dual_phase2_with_advanced_basis(
                           primal_infeasibility_squared,
                           sum_perturb,
                           now);
+      if (num_rejections > 0) {
+        settings.log.debug("Rejected %d leaving rows with small pivots\n", num_rejections);
+      }
     }
 
     if (phase == 2 && settings.inside_mip == 1 && settings.dual_simplex_objective_callback &&
@@ -4441,9 +4602,7 @@ static dual_status_t dual_phase2_with_advanced_basis(
       break;
     }
 
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-      return dual_status_t::CONCURRENT_LIMIT;
-    }
+    if (cuopt::halt_requested(settings)) { return dual_status_t::CONCURRENT_LIMIT; }
   }
   if (status != dual_status_t::TIME_LIMIT && iter >= iter_limit) {
     status = dual_status_t::ITERATION_LIMIT;
@@ -4455,6 +4614,25 @@ static dual_status_t dual_phase2_with_advanced_basis(
 
   if (phase == 2) {
     timers.print_timers(settings);
+    if (settings.inside_mip == 0) {
+      const lu_factor_metrics_t lu = ft.lu_metrics();
+      settings.log.printf(
+        "Dual simplex LU: lu_backend=%s iterations=%d lu_factors=%lld lu_updates=%lld "
+        "lu_ftrans=%lld lu_btrans=%lld lu_nnz=%lld lu_factor_s=%.4f lu_ftran_s=%.4f "
+        "lu_btran_s=%.4f lu_update_s=%.4f\n",
+        ft.gtlu_active() ? "gtlu" : "native",
+        static_cast<int>(iter),
+        static_cast<long long>(lu.factors),
+        static_cast<long long>(lu.updates),
+        static_cast<long long>(lu.ftrans),
+        static_cast<long long>(lu.btrans),
+        static_cast<long long>(lu.lu_nnz),
+        lu.factor_time,
+        lu.ftran_time,
+        lu.btran_time,
+        lu.update_time);
+      if (ft.gtlu_active()) { settings.log.printf("%s\n", ft.gtlu_stats().c_str()); }
+    }
     constexpr bool print_stats = false;
     if constexpr (print_stats) {
       settings.log.printf("Sparse delta_z %8d %8.2f%\n",
@@ -4606,6 +4784,18 @@ template void compute_delta_z<int, double>(const csr_matrix_t<int, double>& Arow
 template void compute_initial_nonbasic_end<int, double>(const std::vector<int>& basic_mark,
                                                         csr_matrix_t<int, double>& Arow,
                                                         std::vector<int>& nonbasic_end);
+template int phase2::refresh_duals_after_refactor<int, double>(
+  const lp_problem_t<int, double>& lp,
+  const simplex_solver_settings_t<int, double>& settings,
+  basis_update_mpf_t<int, double>& ft,
+  const std::vector<int>& basic_list,
+  const std::vector<int>& nonbasic_list,
+  std::vector<variable_status_t>& vstatus,
+  std::vector<double>& objective,
+  std::vector<double>& cB,
+  std::vector<double>& y,
+  std::vector<double>& z,
+  double& work_estimate);
 #endif
 
 }  // namespace cuopt::mathematical_optimization::simplex

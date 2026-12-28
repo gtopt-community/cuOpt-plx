@@ -22,11 +22,15 @@
 #include <cuopt/mathematical_optimization/mip/solver_stats.hpp>
 
 #include <mip_heuristics/local_search/local_search.cuh>
+#include <mip_heuristics/root_lp.hpp>
 #include <mip_heuristics/solution/solution.cuh>
 #include <mip_heuristics/solver.cuh>
+#include <pdlp/solve.cuh>
 #include <utilities/timer.hpp>
 
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace cuopt::mathematical_optimization::mip {
 
@@ -68,6 +72,10 @@ class diversity_manager_t {
                         ls_config_t<i_t, f_t>& ls_config);
 
   void consume_staged_simplex_solution(lp_state_t<i_t, f_t>& lp_state);
+  // Ends one solver of the root LP: gives its solution to branch and bound if it is the first
+  // converged one, or tells branch and bound that none will come
+  void finish_root_lp(const root_lp_result_t<i_t, f_t>& result);
+  void run_root_barrier();
   void set_simplex_solution(const std::vector<f_t>& solution,
                             const std::vector<f_t>& dual_solution,
                             f_t objective);
@@ -100,6 +108,12 @@ class diversity_manager_t {
   std::mutex relaxed_solution_mutex;
   // atomic for signalling pdlp to stop
   std::atomic<int> global_concurrent_halt{0};
+  // The root LP by barrier runs apart from PDLP, so that it can go on for branch and bound after
+  // the heuristics stop waiting for the root LP
+  std::unique_ptr<background_barrier_t<i_t, f_t>> root_barrier;
+  std::atomic<int> root_barrier_halt{0};
+  root_barrier_gate_t root_barrier_gate;
+  root_lp_race_t root_lp_race;
 
   bool run_only_ls_recombiner{false};
   bool run_only_bp_recombiner{false};

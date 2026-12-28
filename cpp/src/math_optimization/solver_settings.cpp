@@ -5,6 +5,7 @@
  */
 /* clang-format on */
 
+#include <cuopt/mathematical_optimization/constants.h>
 #include <cuopt/error.hpp>
 #include <cuopt/export.hpp>
 #include <cuopt/mathematical_optimization/solver_settings.hpp>
@@ -30,6 +31,47 @@ bool string_to_int(const std::string& value, int& result)
   } catch (const std::exception&) {
     return false;
   }
+}
+
+bool named_int_parameter(const std::string& name, const std::string& value, int& result)
+{
+  if (name == CUOPT_SIMPLEX_FACTOR_BACKEND) {
+    if (value == "native" || value == "cuopt") {
+      result = 0;
+      return true;
+    }
+    if (value == "gtlu") {
+      result = 1;
+      return true;
+    }
+  } else if (name == CUOPT_CROSSOVER_BACKEND) {
+    if (value == "native" || value == "cuopt") {
+      result = 0;
+      return true;
+    }
+    if (value == "highs") {
+      result = 1;
+      return true;
+    }
+    if (value == "off" || value == "none") {
+      result = 2;
+      return true;
+    }
+  } else if (name == CUOPT_CROSSOVER_HIGHS_CLEANUP) {
+    if (value == "none" || value == "off") {
+      result = 0;
+      return true;
+    }
+    if (value == "highs") {
+      result = 1;
+      return true;
+    }
+    if (value == "cuopt" || value == "native") {
+      result = 2;
+      return true;
+    }
+  }
+  return false;
 }
 
 template <typename f_t>
@@ -88,18 +130,22 @@ void solver_settings_t<i_t, f_t>::set_parameter_from_string(const std::string& n
   for (auto& param : int_parameters) {
     if (param.param_name == name) {
       i_t value_int;
-      if (string_to_int(value, value_int)) {
-        if (value_int < param.min_value || value_int > param.max_value) {
-          throw std::invalid_argument("Parameter " + name + " value " + value + " out of range");
+      if (!string_to_int(value, value_int)) {
+        int named_value = 0;
+        if (!named_int_parameter(name, value, named_value)) {
+          throw std::invalid_argument("Parameter " + name + " value " + value +
+                                      " is not an integer");
         }
-        *param.value_ptr = value_int;
-        found            = true;
-        if (!output) {
-          CUOPT_LOG_INFO("Setting parameter %s to %d", name.c_str(), value_int);
-          output = true;
-        }
-      } else {
-        throw std::invalid_argument("Parameter " + name + " value " + value + " is not an integer");
+        value_int = static_cast<i_t>(named_value);
+      }
+      if (value_int < param.min_value || value_int > param.max_value) {
+        throw std::invalid_argument("Parameter " + name + " value " + value + " out of range");
+      }
+      *param.value_ptr = value_int;
+      found            = true;
+      if (!output) {
+        CUOPT_LOG_INFO("Setting parameter %s to %d", name.c_str(), value_int);
+        output = true;
       }
     }
   }
@@ -107,7 +153,7 @@ void solver_settings_t<i_t, f_t>::set_parameter_from_string(const std::string& n
     if (param.param_name == name) {
       f_t value_float;
       if (string_to_float<f_t>(value, value_float)) {
-        if (value_float < param.min_value || value_float > param.max_value) {
+        if (!(value_float >= param.min_value && value_float <= param.max_value)) {  // NaN too
           throw std::invalid_argument("Parameter " + name + " value " + value + " out of range");
         }
         *param.value_ptr = value_float;
@@ -175,7 +221,7 @@ void solver_settings_t<i_t, f_t>::set_parameter(const std::string& name, T value
   if constexpr (std::is_same_v<T, f_t>) {
     for (auto& param : float_parameters) {
       if (param.param_name == name) {
-        if (value < param.min_value || value > param.max_value) {
+        if (!(value >= param.min_value && value <= param.max_value)) {  // NaN too
           throw std::invalid_argument("Parameter " + name + " out of range");
         }
         *param.value_ptr = value;

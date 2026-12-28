@@ -24,6 +24,7 @@
 #include <dual_simplex/basis_solves.hpp>
 #include <dual_simplex/bounds_strengthening.hpp>
 #include <dual_simplex/crossover.hpp>
+#include <dual_simplex/highs_crossover_backend.hpp>
 #include <dual_simplex/initial_basis.hpp>
 #include <dual_simplex/logger.hpp>
 #include <dual_simplex/phase2.hpp>
@@ -280,6 +281,17 @@ branch_and_bound_t<i_t, f_t>::branch_and_bound_t(
     original_problem_, settings_, original_lp_, new_slacks_, dualize_info);
   full_variable_types(original_problem_, original_lp_, var_types_);
 
+  // Range of the nonzero |c_j| over the integer variables (objective dynamism for Farkas diving).
+  original_lp_.max_abs_obj_coeff = 0;
+  original_lp_.min_abs_obj_coeff = inf;
+  for (i_t j = 0; j < original_lp_.num_cols; ++j) {
+    const f_t abs_c = std::abs(original_lp_.objective[j]);
+    if (var_types_[j] == variable_type_t::CONTINUOUS || abs_c <= settings_.zero_tol) { continue; }
+    original_lp_.max_abs_obj_coeff = std::max(original_lp_.max_abs_obj_coeff, abs_c);
+    original_lp_.min_abs_obj_coeff = std::min(original_lp_.min_abs_obj_coeff, abs_c);
+  }
+  if (original_lp_.max_abs_obj_coeff == 0) { original_lp_.min_abs_obj_coeff = 0; }
+
   // Check slack
 #ifdef CHECK_SLACKS
   assert(new_slacks_.size() == original_lp_.num_rows);
@@ -460,6 +472,25 @@ void branch_and_bound_t<i_t, f_t>::update_user_bound(const lp_problem_t<i_t, f_t
   user_bound_callback_(user_lower);
 }
 
+// Whether an objective is equal to or better than the upper bound. The bound may come from the
+// early heuristics, through a change of objective scale and offset, before B&B has the solution
+// itself: the tolerance also covers the rounding of that conversion for large objectives.
+template <typename i_t, typename f_t>
+bool branch_and_bound_t<i_t, f_t>::ties_or_improves_upper_bound(f_t obj) const
+{
+  const f_t upper_bound = upper_bound_.load();
+  if (!std::isfinite(upper_bound)) { return true; }
+  return obj <= upper_bound + std::max(settings_.primal_tol, f_t(1e-9) * std::abs(upper_bound));
+}
+
+// Whether a solution of this objective replaces the incumbent
+template <typename i_t, typename f_t>
+bool branch_and_bound_t<i_t, f_t>::accept_new_incumbent(f_t obj) const
+{
+  if (!ties_or_improves_upper_bound(obj)) { return false; }
+  return !incumbent_.has_incumbent || obj < incumbent_.objective;
+}
+
 template <typename i_t, typename f_t>
 bool branch_and_bound_t<i_t, f_t>::set_solution_from_heuristics(const std::vector<f_t>& solution,
                                                                 heuristics_origin_t origin)
@@ -483,7 +514,7 @@ bool branch_and_bound_t<i_t, f_t>::set_solution_from_heuristics(const std::vecto
                              feasible_solution_symbol(origin),
                              compute_user_objective(original_lp_, obj));
 
-  if (!incumbent_.has_incumbent || obj < incumbent_.objective) {
+  if (accept_new_incumbent(obj)) {
     f_t primal_err;
     f_t bound_err;
     i_t num_fractional;
@@ -498,7 +529,7 @@ bool branch_and_bound_t<i_t, f_t>::set_solution_from_heuristics(const std::vecto
       original_lp_, settings_, var_types_, crushed_solution, primal_err, bound_err, num_fractional);
     mutex_original_lp_.unlock();
     mutex_upper_.lock();
-    if (is_feasible && (!incumbent_.has_incumbent || obj < incumbent_.objective)) {
+    if (is_feasible && accept_new_incumbent(obj)) {
       f_t current_upper_bound = upper_bound_.load();
       upper_bound_            = std::min(current_upper_bound, obj);
       incumbent_.set_incumbent_solution(obj, crushed_solution);
@@ -746,7 +777,7 @@ void branch_and_bound_t<i_t, f_t>::repair_heuristic_solutions()
       if (is_feasible) {
         mutex_upper_.lock();
 
-        if (!incumbent_.has_incumbent || repaired_obj < incumbent_.objective) {
+        if (accept_new_incumbent(repaired_obj)) {
           upper_bound_ = std::min(upper_bound_.load(), repaired_obj);
           incumbent_.set_incumbent_solution(repaired_obj, repaired_solution);
           report_heuristic(repaired_obj, heuristics_origin_t::HEURISTICS);
@@ -770,7 +801,8 @@ void branch_and_bound_t<i_t, f_t>::set_solution_at_root(mip_solution_t<i_t, f_t>
 {
   mutex_upper_.lock();
   incumbent_.set_incumbent_solution(root_objective_, root_relax_soln_.x);
-  upper_bound_ = root_objective_;
+  incumbent_.has_incumbent = true;
+  upper_bound_             = root_objective_;
   mutex_upper_.unlock();
 
   print_cut_info(settings_, cut_info);
@@ -788,6 +820,7 @@ void branch_and_bound_t<i_t, f_t>::set_solution_at_root(mip_solution_t<i_t, f_t>
   if (settings_.solution_callback != nullptr) {
     settings_.solution_callback(solution.x, solution.objective);
   }
+
   if (settings_.heuristic_preemption_callback != nullptr) {
     settings_.heuristic_preemption_callback();
   }
@@ -878,7 +911,9 @@ void branch_and_bound_t<i_t, f_t>::set_final_solution(mip_solution_t<i_t, f_t>& 
   if (solver_status_ == mip_status_t::UNSET) {
     if (exploration_stats_.nodes_explored > 0 && exploration_stats_.nodes_unexplored == 0 &&
         upper_bound_ == inf) {
-      solver_status_ = mip_status_t::INFEASIBLE;
+      // A node that was dropped for numerical trouble may hold a solution
+      solver_status_ =
+        lower_bound_numerical_.load() < inf ? mip_status_t::NUMERICAL : mip_status_t::INFEASIBLE;
       if (settings_.heuristic_preemption_callback != nullptr) {
         settings_.heuristic_preemption_callback();
       }
@@ -920,7 +955,7 @@ void branch_and_bound_t<i_t, f_t>::add_feasible_solution(const lp_problem_t<i_t,
                       compute_user_objective(lp, leaf_objective));
 
   mutex_upper_.lock();
-  if (!incumbent_.has_incumbent || leaf_objective < incumbent_.objective) {
+  if (accept_new_incumbent(leaf_objective)) {
     incumbent_.set_incumbent_solution(leaf_objective, sol.empty() ? leaf_solution : sol);
     fetch_min(upper_bound_, leaf_objective);
 
@@ -1384,15 +1419,14 @@ std::pair<node_status_t, branch_direction_t> branch_and_bound_t<i_t, f_t>::updat
   worker->recompute_bounds = true;
 
   if (lp_status == dual_status_t::DUAL_UNBOUNDED) {
-    node_ptr->lower_bound = inf;
-    policy.graphviz(search_tree, node_ptr, "infeasible", 0.0);
+    node_ptr->lower_bound = upper_bound;
+    policy.graphviz(search_tree, node_ptr, "infeasible", upper_bound);
     search_tree.update(node_ptr, node_status_t::INFEASIBLE);
     status = node_status_t::INFEASIBLE;
 
   } else if (lp_status == dual_status_t::CUTOFF) {
-    f_t leaf_obj          = compute_objective(leaf_problem, leaf_solution.x);
     node_ptr->lower_bound = upper_bound;
-    policy.graphviz(search_tree, node_ptr, "cut off", leaf_obj);
+    policy.graphviz(search_tree, node_ptr, "cut off", upper_bound);
     search_tree.update(node_ptr, node_status_t::FATHOMED);
     status = node_status_t::FATHOMED;
 
@@ -3430,10 +3464,13 @@ lp_status_t branch_and_bound_t<i_t, f_t>::solve_root_relaxation(
                                                            edge_norms_,
                                                            work_estimate,
                                                            nullptr);
+    // Any other result decides the root. After numerical trouble, PDLP or barrier still can.
+    if (root_status != lp_status_t::NUMERICAL_ISSUES) { set_root_concurrent_halt(1); }
   }
 
   // Wait for the root relaxation solution to be sent by the diversity manager or dual simplex
   while (!root_crossover_solution_set_.load(std::memory_order_acquire) &&
+         !root_relaxation_unavailable_.load(std::memory_order_acquire) &&
          *get_root_concurrent_halt() == 0) {
     if (received_halt_signal()) {
       root_concurrent_halt_.store(true, std::memory_order_release);
@@ -3469,12 +3506,27 @@ lp_status_t branch_and_bound_t<i_t, f_t>::solve_root_relaxation(
     auto root_crossover_settings            = settings_;
     root_crossover_settings.log.log         = false;
     root_crossover_settings.concurrent_halt = get_root_concurrent_halt();
-    crossover_status_t crossover_status     = crossover(original_lp_,
+    simplex::crossover_info_t crossover_info;
+    const f_t crossover_start_time      = tic();
+    crossover_status_t crossover_status = crossover(original_lp_,
                                                     root_crossover_settings,
                                                     root_crossover_soln_,
                                                     exploration_stats_.start_time,
                                                     root_crossover_soln_,
-                                                    crossover_vstatus_);
+                                                    crossover_vstatus_,
+                                                    &crossover_info);
+    // The log of crossover is off here, so say what ran and how it ended
+    const std::string fallback = crossover_info.fallback_reason.empty()
+                                   ? ""
+                                   : " (highs not used: " + crossover_info.fallback_reason + ")";
+    settings_.log.printf(
+      "Root crossover: backend=%s result=%s time=%.2fs start_dual_residual=%.1e%s%s\n",
+      simplex::crossover_backend_name(crossover_info.backend),
+      simplex::crossover_status_name(crossover_status),
+      toc(crossover_start_time),
+      dual_res_inf,
+      crossover_info.detail.c_str(),
+      fallback.c_str());
 
     // Check if crossover was stopped by dual simplex
     if (crossover_status == crossover_status_t::OPTIMAL) {
@@ -3546,6 +3598,10 @@ lp_status_t branch_and_bound_t<i_t, f_t>::solve_root_relaxation(
       exploration_stats_.total_simplex_iters = root_relax_soln_.iterations;
     }
   } else {
+    settings_.log.printf(
+      "Root crossover: not run, the root is solved by dual simplex (backend=%s)\n",
+      simplex::crossover_backend_name(
+        simplex::resolve_crossover_backend(settings_.crossover_backend)));
     // Wait for the dual simplex to finish (crossover do not produced a solution)
 #pragma omp taskwait depend(in : root_status)
     root_relax_solved_by                   = DualSimplex;
@@ -3605,16 +3661,11 @@ typename branch_and_bound_t<i_t, f_t>::cut_pass_action_t branch_and_bound_t<i_t,
                                                        variable_bounds,
                                                        exploration_stats_.start_time);
   if (!problem_feasible) {
-    if (settings_.heuristic_preemption_callback != nullptr) {
-      settings_.heuristic_preemption_callback();
-    }
-
     solver_status_ = mip_status_t::INFEASIBLE;
     return cut_pass_action_t::RETURN;
   }
   if (toc(exploration_stats_.start_time) >= settings_.time_limit) {
     solver_status_ = mip_status_t::TIME_LIMIT;
-    set_final_solution(solution, root_objective_);
     return cut_pass_action_t::RETURN;
   }
   f_t cut_generation_time = toc(cut_start_time);
@@ -3679,12 +3730,10 @@ typename branch_and_bound_t<i_t, f_t>::cut_pass_action_t branch_and_bound_t<i_t,
   }
   if (received_halt_signal()) {
     solver_status_ = mip_status_t::HALT;
-    set_final_solution(solution, root_objective_);
     return cut_pass_action_t::RETURN;
   }
   if (toc(exploration_stats_.start_time) >= settings_.time_limit) {
     solver_status_ = mip_status_t::TIME_LIMIT;
-    set_final_solution(solution, root_objective_);
     return cut_pass_action_t::RETURN;
   }
 
@@ -3814,7 +3863,6 @@ typename branch_and_bound_t<i_t, f_t>::cut_pass_action_t branch_and_bound_t<i_t,
 
   if (toc(exploration_stats_.start_time) >= settings_.time_limit) {
     solver_status_ = mip_status_t::TIME_LIMIT;
-    set_final_solution(solution, root_objective_);
     return cut_pass_action_t::RETURN;
   }
 
@@ -3843,13 +3891,11 @@ typename branch_and_bound_t<i_t, f_t>::cut_pass_action_t branch_and_bound_t<i_t,
   }
   if (cut_status == dual_status_t::TIME_LIMIT) {
     solver_status_ = mip_status_t::TIME_LIMIT;
-    set_final_solution(solution, root_objective_);
     return cut_pass_action_t::RETURN;
   }
 
   if (cut_status == dual_status_t::CONCURRENT_LIMIT) {
     solver_status_ = mip_status_t::HALT;
-    set_final_solution(solution, root_objective_);
     return cut_pass_action_t::RETURN;
   }
 
@@ -3875,7 +3921,6 @@ typename branch_and_bound_t<i_t, f_t>::cut_pass_action_t branch_and_bound_t<i_t,
     } else if (scratch_status == lp_status_t::CONCURRENT_LIMIT) {
       cut_status     = convert_lp_status_to_dual_status(scratch_status);
       solver_status_ = mip_status_t::HALT;
-      set_final_solution(solution, root_objective_);
       return cut_pass_action_t::RETURN;
     } else {
       settings_.log.printf("Cut status %s\n", simplex::dual_status_to_string(cut_status).c_str());
@@ -3944,13 +3989,11 @@ typename branch_and_bound_t<i_t, f_t>::cut_pass_action_t branch_and_bound_t<i_t,
 
   if (remove_cuts_status == TIME_LIMIT_RETURN) {
     solver_status_ = mip_status_t::TIME_LIMIT;
-    set_final_solution(solution, root_objective_);
     return cut_pass_action_t::RETURN;
   }
 
   if (remove_cuts_status == CONCURRENT_HALT_RETURN) {
     solver_status_ = mip_status_t::HALT;
-    set_final_solution(solution, root_objective_);
     return cut_pass_action_t::RETURN;
   }
   if (remove_cuts_status != 0) {
@@ -3979,8 +4022,6 @@ typename branch_and_bound_t<i_t, f_t>::cut_pass_action_t branch_and_bound_t<i_t,
   f_t rel_gap    = user_relative_gap(user_obj, user_lower);
   f_t abs_gap    = compute_user_abs_gap(original_lp_, upper_bound_.load(), root_objective_);
   if (rel_gap < settings_.relative_mip_gap_tol || abs_gap < settings_.absolute_mip_gap_tol) {
-    if (num_fractional == 0) { set_solution_at_root(solution, cut_info); }
-    set_final_solution(solution, root_objective_);
     solver_status_ = mip_status_t::OPTIMAL;
     return cut_pass_action_t::RETURN;
   }
@@ -4038,29 +4079,40 @@ mip_status_t branch_and_bound_t<i_t, f_t>::solve(mip_solution_t<i_t, f_t>& solut
     if (feasible) {
       const f_t computed_obj = compute_objective(original_lp_, crushed_guess);
       mutex_upper_.lock();
-      incumbent_.set_incumbent_solution(computed_obj, crushed_guess);
-      upper_bound_ = computed_obj;
+      const f_t upper_bound = upper_bound_.load(std::memory_order::relaxed);
+
+      // Populate the incumbent when its objective is equal or better than the current upper bound.
+      // This is quite common in sub-MIP (it is initialized with the current incumbent).
+      const bool accept_guess = ties_or_improves_upper_bound(computed_obj);
+
+      if (accept_guess) {
+        incumbent_.set_incumbent_solution(computed_obj, crushed_guess);
+        upper_bound_ = std::min(upper_bound, computed_obj);
+      }
       mutex_upper_.unlock();
 
-      settings_.log.print_format("Setting initial MIP start. Objective={:+.6e}",
-                                 compute_user_objective(original_lp_, computed_obj));
+      if (accept_guess) {
+        settings_.log.print_format("Setting initial MIP start. Objective={:+.6e}",
+                                   compute_user_objective(original_lp_, computed_obj));
+      } else {
+        settings_.log.print_format(
+          "Ignoring initial MIP start with objective {:+.6e}, worse than the upper bound {:+.6e}",
+          compute_user_objective(original_lp_, computed_obj),
+          compute_user_objective(original_lp_, upper_bound));
+      }
     }
   }
 
   root_relax_soln_.resize(original_lp_.num_rows, original_lp_.num_cols);
 
-  omp_atomic_t<bool>* clique_signal = &signal_extend_cliques_;
-
   if ((settings_.clique_cuts != 0 || settings_.zero_half_cuts != 0) && clique_table_ == nullptr &&
       omp_get_num_threads() >= CUOPT_MIP_CLIQUE_CUTS_REQUIRED_THREAD_COUNT &&
       !settings_.deterministic) {
-    signal_extend_cliques_.store(false, std::memory_order_release);
     mip::clique_config_t clique_config;
     clique_table_ =
       std::make_shared<mip::clique_table_t<i_t, f_t>>(2 * original_problem_.num_cols,
                                                       clique_config.min_clique_size,
                                                       clique_config.max_clique_size_for_extension);
-    auto* initial_clique_table = clique_table_.get();
     typename mip_solver_settings_t<i_t, f_t>::tolerances_t tolerances_for_clique{};
     tolerances_for_clique.presolve_absolute_tolerance = settings_.primal_tol;
     tolerances_for_clique.absolute_tolerance          = settings_.primal_tol;
@@ -4069,13 +4121,19 @@ mip_status_t branch_and_bound_t<i_t, f_t>::solve(mip_solution_t<i_t, f_t>& solut
     tolerances_for_clique.absolute_mip_gap            = settings_.absolute_mip_gap_tol;
     tolerances_for_clique.relative_mip_gap            = settings_.relative_mip_gap_tol;
 
-#pragma omp task priority(CUOPT_DEFAULT_TASK_PRIORITY) depend(out : *clique_signal) \
-  firstprivate(tolerances_for_clique, initial_clique_table)
+    clique_build_ = std::make_shared<background_build_t>(
+      [this, tolerances_for_clique, table = clique_table_](omp_atomic_t<bool>& end_early) {
+        user_problem_t<i_t, f_t> problem_copy = original_problem_;
+        timer_t timer(std::numeric_limits<double>::infinity());
+        mip::find_initial_cliques(problem_copy, tolerances_for_clique, *table, timer, &end_early);
+      });
+
+    // The task can start after the end of this function. It then finds the build done or cancelled
+    // and only needs its own pointer.
+    auto clique_build = clique_build_;
+#pragma omp task priority(CUOPT_DEFAULT_TASK_PRIORITY) firstprivate(clique_build)
     {
-      user_problem_t<i_t, f_t> problem_copy = original_problem_;
-      timer_t timer(std::numeric_limits<double>::infinity());
-      mip::find_initial_cliques(
-        problem_copy, tolerances_for_clique, *initial_clique_table, timer, clique_signal);
+      clique_build->run();
     }
   }
 
@@ -4162,55 +4220,50 @@ mip_status_t branch_and_bound_t<i_t, f_t>::solve(mip_solution_t<i_t, f_t>& solut
   // This stops the clique table generation when the solve exit early. Note that we cannot
   // do this in the destructor since we store the clique_table as a pointer.
   scope_guard cliques_scope([&]() {
-    signal_extend_cliques_.store(true, std::memory_order_release);
-#pragma omp taskwait depend(in : *clique_signal)
+    if (clique_build_) { clique_build_->cancel(); }
   });
 
-  if (root_status == lp_status_t::CONCURRENT_LIMIT) {
-    solver_status_ = mip_status_t::HALT;
-    set_final_solution(solution, -inf);
-    return mip_status_t::HALT;
+  // Only an optimal root LP opens the tree. Every status is listed, so that the compiler reports a
+  // new one that is not handled here.
+  const auto stop_at_root = [&](mip_status_t status, f_t lower_bound) {
+    solver_status_ = status;
+    set_final_solution(solution, lower_bound);
+    return status;
+  };
+  switch (root_status) {
+    case lp_status_t::OPTIMAL: break;
+    case lp_status_t::INFEASIBLE:
+      settings_.log.printf("The root LP relaxation is infeasible\n");
+      if (has_known_solution()) {
+        // No bound depends on the incumbent yet: the two results contradict each other
+        settings_.log.printf("There is a feasible solution, so this proves nothing\n");
+        return stop_at_root(mip_status_t::NUMERICAL, -inf);
+      }
+      return stop_at_root(mip_status_t::INFEASIBLE, inf);
+    case lp_status_t::UNBOUNDED:
+      settings_.log.printf("The root relaxation is unbounded\n");
+      return stop_at_root(mip_status_t::UNBOUNDED, -inf);
+    case lp_status_t::UNBOUNDED_OR_INFEASIBLE:
+      settings_.log.printf("The root relaxation is unbounded or infeasible\n");
+      return stop_at_root(mip_status_t::UNBOUNDED, -inf);
+    case lp_status_t::TIME_LIMIT: return stop_at_root(mip_status_t::TIME_LIMIT, -inf);
+    case lp_status_t::WORK_LIMIT: return stop_at_root(mip_status_t::WORK_LIMIT, -inf);
+    case lp_status_t::ITERATION_LIMIT: return stop_at_root(mip_status_t::ITERATION_LIMIT, -inf);
+    case lp_status_t::CONCURRENT_LIMIT:
+    case lp_status_t::INTERRUPTED: return stop_at_root(mip_status_t::HALT, -inf);
+    case lp_status_t::NUMERICAL_ISSUES:
+    case lp_status_t::CUTOFF:  // no cut-off is set for the root LP
+    case lp_status_t::UNSET: return stop_at_root(mip_status_t::NUMERICAL, -inf);
   }
 
-  if (root_status == lp_status_t::INFEASIBLE) {
-    settings_.log.printf("The root LP relaxation is infeasible\n",
-                         lp_status_to_string(root_status).c_str());
-    return mip_status_t::INFEASIBLE;
-  }
-
-  if (root_status == lp_status_t::UNBOUNDED) {
-    settings_.log.printf("The root relaxation is unbounded\n",
-                         lp_status_to_string(root_status).c_str());
-    if (settings_.heuristic_preemption_callback != nullptr) {
-      settings_.heuristic_preemption_callback();
-    }
-    return mip_status_t::UNBOUNDED;
-  }
-
-  if (root_status == lp_status_t::TIME_LIMIT) {
-    solver_status_ = mip_status_t::TIME_LIMIT;
-    set_final_solution(solution, -inf);
-    return solver_status_;
-  }
-
-  if (root_status == lp_status_t::WORK_LIMIT) {
-    solver_status_ = mip_status_t::WORK_LIMIT;
-    set_final_solution(solution, -inf);
-    return solver_status_;
-  }
-
-  if (root_status == lp_status_t::NUMERICAL_ISSUES) {
-    solver_status_ = mip_status_t::NUMERICAL;
-    set_final_solution(solution, -inf);
-    return solver_status_;
-  }
-
-  assert(root_status == lp_status_t::OPTIMAL);
   settings_.log.print_format("Root relaxation solution found in {} iterations and {:.2f}s by {}\n",
                              root_relax_soln_.iterations,
                              root_relax_elapsed_time,
                              method_to_string(root_relax_solved_by));
   settings_.log.printf("Root relaxation objective %+.8e\n\n", root_relax_soln_.user_objective);
+  settings_.log.print_format("Integer objective coefficient range [{:.6g}, {:.6g}]\n\n",
+                             original_lp_.min_abs_obj_coeff,
+                             original_lp_.max_abs_obj_coeff);
 
   assert(root_vstatus_.size() == original_lp_.num_cols);
   set_uninitialized_steepest_edge_norms<i_t, f_t>(original_lp_, basic_list, edge_norms_);
@@ -4355,7 +4408,7 @@ mip_status_t branch_and_bound_t<i_t, f_t>::solve(mip_solution_t<i_t, f_t>& solut
                                             original_problem_,
                                             probing_implied_bound_,
                                             clique_table_,
-                                            clique_signal);
+                                            clique_build_.get());
 
   std::vector<f_t> saved_solution;
 #ifdef CHECK_CUTS_AGAINST_SAVED_SOLUTION
@@ -4466,8 +4519,31 @@ mip_status_t branch_and_bound_t<i_t, f_t>::solve(mip_solution_t<i_t, f_t>& solut
         settings_.benchmark_info_ptr->cut_generation_time_sec = toc(cut_generation_start_time);
       }
       assert(solver_status_ != mip_status_t::UNSET);
+
+      root_heuristics.stop_and_sync();
+      mutex_upper_.lock();
+      if (incumbent_.has_incumbent && incumbent_.x.size() != original_lp_.num_cols) {
+        std::vector<f_t> uncrushed_incumbent;
+        uncrush_primal_solution(original_problem_, original_lp_, incumbent_.x, uncrushed_incumbent);
+        crush_primal_solution(
+          original_problem_, original_lp_, uncrushed_incumbent, new_slacks_, incumbent_.x);
+      }
+      mutex_upper_.unlock();
+
+      if (solver_status_ == mip_status_t::OPTIMAL && num_fractional == 0) {
+        set_solution_at_root(solution, cut_info);
+      }
+      f_t lower_bound = solver_status_ == mip_status_t::INFEASIBLE ? inf : root_objective_;
+      if (solver_status_ == mip_status_t::INFEASIBLE && has_known_solution()) {
+        // The incumbent has tightened the bounds: nothing better than the incumbent exists
+        solver_status_ = mip_status_t::OPTIMAL;
+        lower_bound    = upper_bound_.load();
+      }
+      set_final_solution(solution, lower_bound);
+
       return solver_status_;
     }
+
     if (cut_pass_action == cut_pass_action_t::BREAK) { break; }
   }
 
@@ -4527,6 +4603,7 @@ mip_status_t branch_and_bound_t<i_t, f_t>::solve(mip_solution_t<i_t, f_t>& solut
                                symmetry_,
                                pc_);
   }
+  pc_.root_lp_iterations = exploration_stats_.total_simplex_iters;
 
   if (received_halt_signal()) {
     solver_status_ = mip_status_t::HALT;
@@ -4575,8 +4652,10 @@ mip_status_t branch_and_bound_t<i_t, f_t>::solve(mip_solution_t<i_t, f_t>& solut
       mutex_original_lp_.unlock();
       if (!feasible) {
         settings_.log.printf("Bound strengthening failed\n");
-        return mip_status_t::NUMERICAL;  // We had a feasible integer solution, but bound
-                                         // strengthening thinks we are infeasible.
+        // We had a feasible integer solution, but bound strengthening thinks we are infeasible.
+        solver_status_ = mip_status_t::NUMERICAL;
+        set_final_solution(solution, root_objective_);
+        return solver_status_;
       }
       // Go through and check the fractional variables and remove any that are now fixed to their
       // bounds
@@ -5184,7 +5263,11 @@ void branch_and_bound_t<i_t, f_t>::deterministic_sync_callback()
 
   if (!deterministic_workers_->any_has_work()) {
     // Tree exhausted - check if we found a solution
-    if (upper_bound == std::numeric_limits<f_t>::infinity()) {
+    if (deterministic_global_termination_status_ != mip_status_t::OPTIMAL &&
+        lower_bound_numerical_.load() < upper_bound) {
+      // A node that was dropped for numerical trouble may hold a better solution
+      deterministic_global_termination_status_ = mip_status_t::NUMERICAL;
+    } else if (upper_bound == std::numeric_limits<f_t>::infinity()) {
       deterministic_global_termination_status_ = mip_status_t::INFEASIBLE;
     } else {
       deterministic_global_termination_status_ = mip_status_t::OPTIMAL;
@@ -5274,7 +5357,7 @@ node_status_t branch_and_bound_t<i_t, f_t>::solve_node_deterministic(
 #endif
 
   if (!feasible) {
-    node_ptr->lower_bound = std::numeric_limits<f_t>::infinity();
+    node_ptr->lower_bound = worker.local_upper_bound;
     search_tree.update(node_ptr, node_status_t::INFEASIBLE);
     worker.record_infeasible(node_ptr);
     --exploration_stats_.nodes_unexplored;
@@ -5378,7 +5461,7 @@ void branch_and_bound_t<i_t, f_t>::deterministic_process_worker_solutions(
              deterministic_current_horizon_);
 
       bool improved = false;
-      if (!incumbent_.has_incumbent || sol->objective < incumbent_.objective) {
+      if (accept_new_incumbent(sol->objective)) {
         upper_bound_ = std::min(upper_bound_.load(), sol->objective);
         incumbent_.set_incumbent_solution(sol->objective, sol->solution);
         current_upper = sol->objective;
@@ -5542,7 +5625,7 @@ void branch_and_bound_t<i_t, f_t>::deterministic_sort_replay_events(
       // Process heuristic solution at its correct work unit timestamp position
       f_t new_upper = std::numeric_limits<f_t>::infinity();
 
-      if (!incumbent_.has_incumbent || hsol.objective < incumbent_.objective) {
+      if (accept_new_incumbent(hsol.objective)) {
         upper_bound_ = std::min(upper_bound_.load(), hsol.objective);
         incumbent_.set_incumbent_solution(hsol.objective, hsol.solution);
         new_upper = hsol.objective;

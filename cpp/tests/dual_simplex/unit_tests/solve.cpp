@@ -5,6 +5,7 @@
  */
 /* clang-format on */
 
+#include <atomic>
 #include <cstdio>
 
 #include <utilities/common_utils.hpp>
@@ -330,6 +331,39 @@ TEST(dual_simplex, dual_variable_greater_than)
   EXPECT_NEAR(solution.y[1], 1.0, 1e-6);
   EXPECT_NEAR(solution.z[0], 2.0, 1e-6);
   EXPECT_NEAR(solution.z[1], 0.0, 1e-6);
+}
+
+// In the root cut loop the halt flag is the one of the whole solve or of the caller. A solve that
+// ends must not raise it, or branch and bound stops after a successful solve from scratch.
+TEST(dual_simplex, a_solve_that_ends_does_not_raise_the_halt_flag)
+{
+  raft::handle_t handle{};
+  user_problem_t<int, double> user_problem(&handle);
+  // minimize 3 x0 + 2 x1 subject to x0 + x1 >= 1 and x0 + 2 x1 >= 3
+  user_problem.num_rows  = 2;
+  user_problem.num_cols  = 2;
+  user_problem.objective = {3.0, 2.0};
+  user_problem.A.m       = 2;
+  user_problem.A.n       = 2;
+  user_problem.A.nz_max  = 4;
+  user_problem.A.reallocate(4);
+  user_problem.A.col_start    = {0, 2, 4};
+  user_problem.A.i            = {0, 1, 0, 1};
+  user_problem.A.x            = {1.0, 1.0, 1.0, 2.0};
+  user_problem.rhs            = {1.0, 3.0};
+  user_problem.row_sense      = {'G', 'G'};
+  user_problem.lower          = {0.0, 0.0};
+  user_problem.upper          = {inf, inf};
+  user_problem.num_range_rows = 0;
+
+  std::atomic<int> halt{0};
+  simplex_solver_settings_t<int, double> settings;
+  settings.inside_mip      = 1;
+  settings.concurrent_halt = &halt;
+  lp_solution_t<int, double> solution(user_problem.num_rows, user_problem.num_cols);
+  EXPECT_EQ(solve_linear_program(user_problem, settings, solution), lp_status_t::OPTIMAL);
+  EXPECT_NEAR(solution.objective, 3.0, 1e-6);
+  EXPECT_EQ(halt.load(), 0);
 }
 
 }  // namespace cuopt::mathematical_optimization::simplex::test

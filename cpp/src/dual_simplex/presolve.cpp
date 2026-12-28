@@ -791,64 +791,70 @@ i_t remove_empty_rows(lp_problem_t<i_t, f_t>& problem,
   return retval;
 }
 
+// Takes out the columns with x_j = 0 as their only value (lower = upper; the caller has shifted the
+// lower bounds to zero, so neither the right-hand side nor the objective changes).
+//
+// The barrier cannot keep them: x_j + w_j = 0 with x_j, w_j > 0 has no interior. Their two bound
+// multipliers z_j and v_j grow like mu / x_j without limit, and the dual residual, which holds
+// z_j - v_j, gets a rounding error of eps times that size. Once it exceeds the tolerance the
+// solve cannot end any more.
+//
+// Only equal bounds count, not nearly equal ones: a column with a narrow range has an interior
+// and a value to choose.
 template <typename i_t, typename f_t>
-i_t remove_fixed_variables(f_t fixed_tolerance,
-                           lp_problem_t<i_t, f_t>& problem,
-                           i_t& fixed_variables)
+void remove_fixed_variables(f_t feasibility_tol,
+                            lp_problem_t<i_t, f_t>& problem,
+                            presolve_info_t<i_t, f_t>& presolve_info,
+                            i_t& linear_cols)
 {
-  constexpr bool verbose = false;
-  if (verbose) { printf("Removing %d fixed variables\n", fixed_variables); }
-  // We have a variable with l_j = x_j = u_j
-  // Constraints of the form
-  //
-  // sum_{k != j} a_ik * x_k + a_ij * x_j {=, <=} beta
-  // become
-  // sum_{k != j} a_ik * x_k {=, <=} beta - a_ij * l_j
-  //
-  // The cost function
-  // sum_{k != j} c_k * x_k + c_j * x_j
-  // becomes
-  // sum_{k != j} c_k * x_k + c_j l_j
-
-  std::vector<i_t> col_marker(problem.num_cols);
+  auto is_fixed = [&](i_t j) { return problem.lower[j] == 0 && problem.upper[j] == 0; };
+  std::vector<i_t> col_marker(problem.num_cols, 0);
+  i_t num_fixed = 0;
   for (i_t j = 0; j < problem.num_cols; ++j) {
-    if (std::abs(problem.upper[j] - problem.lower[j]) < fixed_tolerance) {
+    if (is_fixed(j)) {
       col_marker[j] = 1;
-      for (i_t p = problem.A.col_start[j]; p < problem.A.col_start[j + 1]; ++p) {
-        const i_t i   = problem.A.i[p];
-        const f_t aij = problem.A.x[p];
-        problem.rhs[i] -= aij * problem.lower[j];
-      }
-      problem.obj_constant += problem.objective[j] * problem.lower[j];
-    } else {
-      col_marker[j] = 0;
+      num_fixed++;
     }
   }
+  if (num_fixed == 0 || num_fixed == problem.num_cols) { return; }
 
-  problem.A.remove_columns(col_marker);
-
-  // Clean up objective, lower, upper, and col_names
-  i_t new_cols = problem.A.n;
-  if (verbose) { printf("new cols %d\n", new_cols); }
-  std::vector<f_t> objective(new_cols);
-  std::vector<f_t> lower(new_cols);
-  std::vector<f_t> upper(new_cols);
+  presolve_info.fixed_variables.reserve(num_fixed);
+  presolve_info.not_fixed_variables.reserve(problem.num_cols - num_fixed);
+  std::vector<i_t> row_count(problem.num_rows, 0);
+  std::vector<i_t> row_lost_a_column(problem.num_rows, 0);
   i_t new_j = 0;
   for (i_t j = 0; j < problem.num_cols; ++j) {
-    if (!col_marker[j]) {
-      objective[new_j] = problem.objective[j];
-      lower[new_j]     = problem.lower[j];
-      upper[new_j]     = problem.upper[j];
+    for (i_t p = problem.A.col_start[j]; p < problem.A.col_start[j + 1]; ++p) {
+      if (col_marker[j]) {
+        row_lost_a_column[problem.A.i[p]] = 1;
+      } else {
+        row_count[problem.A.i[p]]++;
+      }
+    }
+    if (col_marker[j]) {
+      presolve_info.fixed_variables.push_back(j);
+    } else {
+      presolve_info.not_fixed_variables.push_back(j);
+      problem.objective[new_j] = problem.objective[j];
+      problem.lower[new_j]     = problem.lower[j];
+      problem.upper[new_j]     = problem.upper[j];
       new_j++;
-      fixed_variables--;
     }
   }
-  problem.objective = objective;
-  problem.lower     = lower;
-  problem.upper     = upper;
-  problem.num_cols  = problem.A.n;
-  if (verbose) { printf("Finishing fixed columns\n"); }
-  return 0;
+  problem.A.remove_columns(col_marker);
+  problem.num_cols = problem.A.n;
+  problem.objective.resize(problem.num_cols);
+  problem.lower.resize(problem.num_cols);
+  problem.upper.resize(problem.num_cols);
+  linear_cols = linear_variable_count(problem);
+
+  // A row of fixed columns only: its right-hand side is now the violation at their values, which
+  // is rarely an exact zero after the shifts
+  for (i_t i = 0; i < problem.num_rows; ++i) {
+    if (row_count[i] == 0 && row_lost_a_column[i] && std::abs(problem.rhs[i]) <= feasibility_tol) {
+      problem.rhs[i] = 0;
+    }
+  }
 }
 
 // Adds one slack column s_k per entry of `rows`; slack k has a single nonzero in row i = rows[k]:
@@ -1445,8 +1451,10 @@ void convert_user_problem(const user_problem_t<i_t, f_t>& user_problem,
       for (i_t j : equality_rows) {
         dual_problem.lower[j] = -inf;
       }
-      dual_problem.obj_constant = 0.0;
-      dual_problem.obj_scale    = -1.0;
+      // The dual's optimum is minus the primal's, so negating the constant and the
+      // scale keeps obj_scale * (obj + obj_constant) equal to the user objective.
+      dual_problem.obj_constant = -problem.obj_constant;
+      dual_problem.obj_scale    = -problem.obj_scale;
 
       equal_rows = problem.num_cols;
       less_rows  = 0;
@@ -1787,7 +1795,7 @@ i_t presolve(const lp_problem_t<i_t, f_t>& original,
 
     auto old_objective = problem.objective;
     if (problem.Q.n > 0) {
-      for (i_t row = 0; row < linear_cols; row++) {
+      for (i_t row = 0; row < problem.Q.m; row++) {
         i_t row_start = problem.Q.row_start[row];
         i_t row_end   = problem.Q.row_start[row + 1];
         for (i_t p = row_start; p < row_end; p++) {
@@ -1825,6 +1833,17 @@ i_t presolve(const lp_problem_t<i_t, f_t>& original,
         problem.upper[j] -= problem.lower[j];
         problem.lower[j] = 0.0;
       }
+    }
+  }
+
+  // Not on the path that solves a sequence of LPs, which keeps the columns of the first one, nor
+  // with a quadratic objective or cones, whose columns are tied to other data
+  if (settings.barrier_remove_fixed_variables && settings.barrier_presolve &&
+      settings.barrier_eliminate_free_variables && problem.Q.n == 0 && !has_cones) {
+    remove_fixed_variables<i_t, f_t>(settings.primal_tol, problem, presolve_info, linear_cols);
+    if (!presolve_info.fixed_variables.empty()) {
+      settings.log.printf("Presolve removing %d fixed variables\n",
+                          static_cast<int>(presolve_info.fixed_variables.size()));
     }
   }
 
@@ -2434,6 +2453,21 @@ void uncrush_solution(const presolve_info_t<i_t, f_t>& presolve_info,
     input_y = input_y_copy;
   }
 
+  if (!presolve_info.fixed_variables.empty()) {
+    // The value is zero before the lower bound is added back. The reduced cost follows below, once
+    // the dual values are final.
+    const size_t n =
+      presolve_info.fixed_variables.size() + presolve_info.not_fixed_variables.size();
+    std::vector<f_t> expanded_x(n, 0);
+    std::vector<f_t> expanded_z(n, 0);
+    for (size_t k = 0; k < presolve_info.not_fixed_variables.size(); ++k) {
+      expanded_x[presolve_info.not_fixed_variables[k]] = input_x[k];
+      expanded_z[presolve_info.not_fixed_variables[k]] = input_z[k];
+    }
+    input_x = std::move(expanded_x);
+    input_z = std::move(expanded_z);
+  }
+
   if (presolve_info.removed_lower_bounds.size() > 0) {
     i_t num_lower_bounds = 0;
 
@@ -2493,6 +2527,15 @@ void uncrush_solution(const presolve_info_t<i_t, f_t>& presolve_info,
         input_z[Arow.j[p]] -= Arow.x[p] * du;
       }
     }
+  }
+
+  // z_j = c_j - a_j' y
+  for (const i_t j : presolve_info.fixed_variables) {
+    f_t z = original_problem.objective[j];
+    for (i_t p = original_problem.A.col_start[j]; p < original_problem.A.col_start[j + 1]; ++p) {
+      z -= original_problem.A.x[p] * input_y[original_problem.A.i[p]];
+    }
+    input_z[j] = z;
   }
 
   assert(uncrushed_x.size() == input_x.size());

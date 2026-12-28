@@ -112,6 +112,7 @@ class MILPTerminationStatus(IntEnum):
     Unbounded = mip_termination_status_t.Unbounded
     TimeLimit = mip_termination_status_t.TimeLimit
     UnboundedOrInfeasible = mip_termination_status_t.UnboundedOrInfeasible
+    NumericalError = mip_termination_status_t.NumericalError
 
 
 class LPTerminationStatus(IntEnum):

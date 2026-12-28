@@ -50,12 +50,14 @@ struct simplex_solver_settings_t {
       barrier_relative_optimality_tol(1e-8),
       barrier_relative_complementarity_tol(1e-8),
       barrier_relative_objective_gap_tol(1e-6),
+      barrier_check_objective_gap(false),
       barrier_relaxed_feasibility_tol(1e-4),
       barrier_relaxed_optimality_tol(1e-4),
       barrier_relaxed_complementarity_tol(1e-4),
       barrier_relaxed_relative_objective_gap_tol(1e-4),
       cut_off(std::numeric_limits<f_t>::infinity()),
       steepest_edge_ratio(0.5),
+      dual_pivot_reject_tol(0.0),
       steepest_edge_primal_tol(1e-9),
       hypersparse_threshold(0.05),
       threshold_partial_pivoting_tol(1.0 / 10.0),
@@ -63,20 +65,25 @@ struct simplex_solver_settings_t {
       use_harris_ratio(false),
       use_bound_flip_ratio(true),
       scale_columns(true),
+      scale_rows(true),
       relaxation(false),
       use_left_looking_lu(false),
       eliminate_singletons(true),
       print_presolve_stats(true),
       barrier_presolve(false),
       barrier_eliminate_free_variables(true),
+      barrier_remove_fixed_variables(true),
+      barrier_primal_proximal(1e-10),
       cudss_deterministic(false),
       deterministic(false),
       barrier(false),
       eliminate_dense_columns(true),
       barrier_iterative_refinement(true),
+      barrier_infeasibility_detection(true),
       barrier_adaptive_regularization(-1),
       barrier_primal_regularization(-1.0),
       barrier_dual_regularization(-1.0),
+      barrier_adat_diagonal_shift(-1.0),
       barrier_step_scale(0.9),
       barrier_soc_threshold(100),
       num_gpus(1),
@@ -87,6 +94,13 @@ struct simplex_solver_settings_t {
       initial_perturbation(-1),
       remove_perturbation(-1),
       primal_pricing(1),
+      simplex_factor_backend(0),
+      gtlu_roundoff_drop(-1.0),
+      gtlu_refactor_growth(1.0),
+      crossover_cleanup(1),
+      relative_cost_perturbation(false),
+      crossover_backend(0),
+      crossover_highs_cleanup(1),
       barrier_dual_initial_point(barrier_dual_initial_point_t::Automatic),
       postsolve_info(-1),
       barrier_presolve_bound_free_variables(-1),
@@ -118,6 +132,8 @@ struct simplex_solver_settings_t {
       mip_batch_pdlp_strong_branching(0),
       mip_batch_pdlp_reliability_branching(0),
       strong_branching_simplex_iteration_limit(-1),
+      strong_branching_total_iteration_limit(-1),
+      reliability_branching_iteration_limit(-1),
       random_seed(0),
       bnb_steal_chance(-1),
       bnb_nodes_per_steal(-1),
@@ -129,7 +145,8 @@ struct simplex_solver_settings_t {
       solution_callback(nullptr),
       heuristic_preemption_callback(nullptr),
       dual_simplex_objective_callback(nullptr),
-      concurrent_halt(nullptr)
+      concurrent_halt(nullptr),
+      user_interrupt(nullptr)
   {
   }
 
@@ -155,8 +172,10 @@ struct simplex_solver_settings_t {
   f_t barrier_relative_feasibility_tol;  // Relative feasibility tolerance for barrier method
   f_t barrier_relative_optimality_tol;   // Relative optimality tolerance for barrier method
   f_t
-    barrier_relative_complementarity_tol;   // Relative complementarity tolerance for barrier method
-  f_t barrier_relative_objective_gap_tol;   // Relative objective gap tolerance for barrier method
+    barrier_relative_complementarity_tol;  // Relative complementarity tolerance for barrier method
+  f_t barrier_relative_objective_gap_tol;  // Relative objective gap tolerance for barrier method
+  // Check the objective gap in linear programs too
+  bool barrier_check_objective_gap;
   f_t barrier_relaxed_feasibility_tol;      // Relative feasibility tolerance for barrier method
   f_t barrier_relaxed_optimality_tol;       // Relative optimality tolerance for barrier method
   f_t barrier_relaxed_complementarity_tol;  // Relative complementarity tolerance for barrier method
@@ -165,6 +184,10 @@ struct simplex_solver_settings_t {
   f_t cut_off;  // If the dual objective is greater than the cutoff we stop
   f_t
     steepest_edge_ratio;  // the ratio of computed steepest edge mismatch from updated steepest edge
+  // Dual simplex: reject the leaving row for this factorization when the entering pivot
+  // |alpha_r| is below dual_pivot_reject_tol * max(1, max_j |alpha_rj|); 0 (default) disables.
+  // Experimental: on a 1M-row LP it kept |x_B| below ~1e9 but did not speed up convergence.
+  f_t dual_pivot_reject_tol;
   f_t steepest_edge_primal_tol;  // Primal tolerance divided by steepest edge norm
   f_t hypersparse_threshold;
   mutable f_t threshold_partial_pivoting_tol;
@@ -173,6 +196,7 @@ struct simplex_solver_settings_t {
   bool use_harris_ratio;           // true if using the harris ratio test
   bool use_bound_flip_ratio;       // true if using the bound flip ratio test
   bool scale_columns;              // true to scale the columns of A
+  bool scale_rows;                 // true to allow LP row scaling outside MIP
   bool relaxation;                 // true to only solve the LP relaxation of a MIP
   bool
     use_left_looking_lu;  // true to use left looking LU factorization, false to use right looking
@@ -180,11 +204,15 @@ struct simplex_solver_settings_t {
   bool print_presolve_stats;              // true to print presolve stats
   bool barrier_presolve;                  // true to use barrier presolve
   bool barrier_eliminate_free_variables;  // true to eliminate zero-cost free variables
+  bool barrier_remove_fixed_variables;    // true to take out variables with equal bounds (LPs)
+  f_t barrier_primal_proximal;            // relative proximal term on A*D*A^T (LPs), 0 off
   bool cudss_deterministic;  // true to use cuDSS deterministic mode, false for non-deterministic
   bool barrier;              // true to use barrier method, false to use dual simplex method
   bool deterministic;  // true to use B&B deterministic mode, false to use non-deterministic mode
-  bool eliminate_dense_columns;         // true to eliminate dense columns from A*D*A^T
-  bool barrier_iterative_refinement;    // true to use iterative refinement for barrier method
+  bool eliminate_dense_columns;       // true to eliminate dense columns from A*D*A^T
+  bool barrier_iterative_refinement;  // true to use iterative refinement for barrier method
+  bool
+    barrier_infeasibility_detection;  // true to stop at a verified primal infeasibility certificate
   int barrier_adaptive_regularization;  // -1 automatic, 0 disabled, 1 enabled
   f_t barrier_primal_regularization;    // -1 automatic (has_soc ? 1e-8 : 1e-6), else user-specified
                                         // initial primal regularization (augmented system's (2,2)
@@ -195,6 +223,8 @@ struct simplex_solver_settings_t {
                                     // initial dual regularization (augmented system's (1,1) block
                                     // diagonal) for the first barrier factorization. Same adaptive
                                     // caveat as above.
+  f_t barrier_adat_diagonal_shift;  // relative shift of the diagonal of the factorized A*D*A^T:
+                                    // -1 automatic, 0 off (barrier/adat_shift.hpp)
   f_t barrier_step_scale;           // step scale for barrier method
   i_t barrier_soc_threshold;        // SOC dimension above which rank-2 sparse scaling is used
   int num_gpus;   // Number of GPUs to use (maximum of 2 gpus are supported at the moment)
@@ -202,9 +232,35 @@ struct simplex_solver_settings_t {
   i_t augmented;  // -1 automatic, 0 to solve with ADAT, 1 to solve with augmented system
   i_t dualize;    // -1 automatic, 0 to not dualize, 1 to dualize
   i_t ordering;   // -1 automatic, 0 to use nested dissection, 1 to use AMD
-  i_t initial_perturbation;  // -1 automatic, 0 to not perturb, 1 to perturb
-  i_t remove_perturbation;   // -1 automatic, 0 disabled, 1 enabled
-  i_t primal_pricing;        // 0 Dantzig, 1 Devex (default)
+  i_t initial_perturbation;    // -1 automatic, 0 to not perturb, 1 to perturb
+  i_t remove_perturbation;     // -1 automatic, 0 disabled, 1 enabled
+  i_t primal_pricing;          // 0 Dantzig, 1 Devex (default)
+  i_t simplex_factor_backend;  // basis LU: 0 cuOpt's own (default), 1 gtlu (CUOPT_GTLU_FACTOR)
+  f_t gtlu_roundoff_drop;      // gtlu relative roundoff floor c (c*eps*max|x|); < 0 gtlu default
+  // gtlu backend refactor clock: refactor when gtlu's growth work since the
+  // factor reaches w * factor work (w = this, 1 as in HiGHS-dse); <= 0 keeps
+  // cuOpt's own clock (num_updates > refactor_frequency && solve_work >
+  // refactor_work). Env CUOPT_GTLU_REFACTOR_GROWTH overrides.
+  f_t gtlu_refactor_growth;
+  // Crossover clean-up: 0 legacy (dual phase 1 + dual phase 2 with an O(1)
+  // cost perturbation); 1 (default) scale-aware: a basis that is primal
+  // feasible to a relative tolerance goes straight to primal simplex, and
+  // the dual phase 2 of the clean-up perturbs costs relative to |c_j|.
+  i_t crossover_cleanup;
+  // Dual phase 2 cost perturbation relative to |c_j| plus a c*eps*max|c|
+  // floor, instead of the dampened absolute perturbation (set by the
+  // crossover clean-up when crossover_cleanup = 1).
+  bool relative_cost_perturbation;
+  // Crossover backend: 0 native cuOpt (default), 1 HiGHS/IPX (highs_xover_*
+  // C ABI, falls back to native when unavailable), 2 off (interior point).
+  i_t crossover_backend;
+  // Clean-up of a non-optimal HiGHS crossover basis (crossover_backend = 1):
+  // 0 none (vertex returned as is), 1 (default) HiGHS primal simplex from the
+  // crossover basis inside libhighs (ABI revision 2), 2 cuOpt primal simplex
+  // from the returned basis (primal-feasible vertex only).
+  i_t crossover_highs_cleanup;
+  // Absolute path of libhighs; empty: the one of the build (highs_crossover_backend.hpp)
+  std::string crossover_highs_library;
   barrier_dual_initial_point_t
     barrier_dual_initial_point;               // -1 automatic, 0 Lustig-Marsten-Shanno,
                                               // 1 dual least squares, 2 SeDuMi mu-based
@@ -251,6 +307,10 @@ struct simplex_solver_settings_t {
   // 0, 1 - estimate the objective change using a single pivot of dual simplex
   // >1 - set as the iteration limit in dual simplex
   i_t strong_branching_simplex_iteration_limit;
+  // Simplex iterations of all these trial branches together; -1 - no limit
+  i_t strong_branching_total_iteration_limit;
+  // Simplex iterations of the trial branches in the tree; -1 - automatic
+  i_t reliability_branching_iteration_limit;
 
   mip_diving_hyper_params_t<i_t, f_t> diving_settings;  // Settings for the diving heuristics
 
@@ -282,6 +342,9 @@ struct simplex_solver_settings_t {
   mutable logger_t log;
   std::atomic<int>* concurrent_halt;  // if nullptr ignored, if !nullptr, 0 if solver should
                                       // continue, 1 if solver should halt
+  // User interrupt (cuOptSetInterruptFlag): non-owning, read only; a non-zero value stops the
+  // solve at its next check with status INTERRUPTED (user_interrupt.hpp). nullptr: no flag.
+  const int* user_interrupt;
   // Optional non-owning pointer to run-level benchmark stats.
   benchmark_info_t* benchmark_info_ptr = nullptr;
 };

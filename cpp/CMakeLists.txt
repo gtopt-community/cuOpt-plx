@@ -38,6 +38,10 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF CACHE BOOL "Disable C++20 module scanning")
 
 rapids_cmake_write_version_file(include/cuopt/version_config.hpp)
+
+include(cmake/check_api_numbers.cmake)
+cuopt_check_api_numbers("${CMAKE_CURRENT_SOURCE_DIR}/include/cuopt/mathematical_optimization/constants.h")
+
 # ##################################################################################################
 # - build type ------------------------------------------------------------------------------------
 
@@ -48,6 +52,7 @@ rapids_cmake_build_type(Release)
 # - User Options  ------------------------------------------------------------
 option(CMAKE_CUDA_LINEINFO "Enable the -lineinfo option for nvcc useful for cuda-memcheck / profiler" ON)
 option(BUILD_TESTS "Configure CMake to build tests" ON)
+option(CUOPT_SLOW_TESTS "Register the slow test tier (ctest label slow; long solves of real models, data fetched from a release; cpp/tests/slow/README.md)" OFF)
 option(BUILD_LP_ONLY "Build only linear programming components, exclude routing and MIP-specific files" OFF)
 option(BUILD_MIP_BENCHMARKS "Build MIP benchmarks" OFF)
 option(SKIP_C_PYTHON_ADAPTERS "Skip building C and Python adapter files (cython_solve.cu and cuopt_c.cpp)" OFF)
@@ -58,6 +63,12 @@ option(CUOPT_BUILD_STATIC_LIB "Build libcuopt_static.a for embedding into a self
 option(WRITE_FATBIN "Enable fatbin writing" ON)
 option(HOST_LINEINFO "Build with debug line information for host code" OFF)
 option(EXPORT_DEBUG_SYMBOLS "Expose internal symbols for debugging and profiling" OFF)
+option(CUOPT_GTLU_FACTOR "Compile the gtlu (gtopt-lu) basis factorisation of the simplex, selected at run time (simplex_factor_backend / CUOPT_SIMPLEX_FACTOR_BACKEND=gtlu)" OFF)
+
+set(CUOPT_HIGHS_LIBRARY "" CACHE STRING "Absolute path of the libhighs that crossover_backend=highs loads when the setting crossover_highs_library is empty; empty: none")
+if (CUOPT_HIGHS_LIBRARY AND NOT IS_ABSOLUTE "${CUOPT_HIGHS_LIBRARY}")
+    message(FATAL_ERROR "CUOPT_HIGHS_LIBRARY must be an absolute path: ${CUOPT_HIGHS_LIBRARY}")
+endif ()
 
 message(VERBOSE "cuOpt: Enable nvcc -lineinfo: ${CMAKE_CUDA_LINEINFO}")
 message(VERBOSE "cuOpt: Build cuOpt unit-tests: ${BUILD_TESTS}")
@@ -297,7 +308,7 @@ endif ()
 FetchContent_Declare(
         papilo
         GIT_REPOSITORY "https://github.com/scipopt/papilo.git"
-        GIT_TAG "815a2cc77597d9a07d6d6aadf0ba23fb52ae5117"
+        GIT_TAG "eefaceed6d29559052dc8076ae1ebbf78be7eef2"
         GIT_PROGRESS TRUE
         EXCLUDE_FROM_ALL
         SYSTEM
@@ -311,11 +322,12 @@ option(LUSOL "Disable LUSOL" OFF)
 FetchContent_MakeAvailable(papilo)
 
 # PSLP - Lightweight C presolver for linear programs
+# Adds 64-bit CSR row offsets (Ap64) for larger datasets.
 # https://github.com/dance858/PSLP
 FetchContent_Declare(
         pslp
         GIT_REPOSITORY "https://github.com/dance858/PSLP.git"
-        GIT_TAG "v0.1.0"
+        GIT_TAG "5dc0db92b38ff1f8fdb921f8a324befc48c81d58"
         GIT_PROGRESS TRUE
         EXCLUDE_FROM_ALL
         SYSTEM
@@ -326,6 +338,9 @@ set(BUILD_SHARED_LIBS_SAVED ${BUILD_SHARED_LIBS})
 set(BUILD_SHARED_LIBS OFF)
 FetchContent_MakeAvailable(pslp)
 set(BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS_SAVED})
+# PSLP's C functions have generic names (transpose, update_lb, ...): keep them out of
+# libcuopt's dynamic symbol table, where they could interpose a host's symbols of the same name
+set_target_properties(PSLP PROPERTIES C_VISIBILITY_PRESET hidden)
 
 FetchContent_Declare(
         highway
@@ -597,6 +612,22 @@ set(CUOPT_CLIENT_SRC_FILES)
 set(MPS_FAST_SRC_FILES)
 add_subdirectory(src)
 
+set(_cuopt_gtlu_objs)
+if (CUOPT_GTLU_FACTOR)
+    include(cmake/thirdparty/get_gtlu.cmake)
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/dual_simplex/gtlu_basis_factor_select.cpp
+            DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            APPEND PROPERTY COMPILE_DEFINITIONS CUOPT_GTLU_FACTOR)
+    set(_cuopt_gtlu_objs $<TARGET_OBJECTS:cuopt_gtlu>)
+endif ()
+
+if (CUOPT_HIGHS_LIBRARY)
+    message(STATUS "cuOpt: libhighs of crossover_backend=highs: ${CUOPT_HIGHS_LIBRARY}")
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/dual_simplex/highs_crossover_backend.cpp
+            DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            APPEND PROPERTY COMPILE_DEFINITIONS "CUOPT_HIGHS_LIBRARY=\"${CUOPT_HIGHS_LIBRARY}\"")
+endif ()
+
 if (HOST_LINEINFO)
     set_source_files_properties(
             ${CUOPT_ROUTING_SRC_FILES} ${CUOPT_MATHOPT_SRC_FILES} ${CUOPT_CLIENT_SRC_FILES}
@@ -699,6 +730,18 @@ endif (NOT SKIP_GRPC_BUILD)
 # ##################################################################################################
 # - cuopt component libraries (SHARED) -----------------------------------------------------------
 
+# Helper: std:: instantiations and the embedded TBB / KaMinPar stay out of a shared library's
+# dynamic symbol table (see libcuopt_exports.map): a host built with another libstdc++ must
+# not interpose them.
+function(cuopt_hide_std_symbols target)
+    if (NOT EXPORT_DEBUG_SYMBOLS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(${target} PRIVATE
+                "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/libcuopt_exports.map")
+        set_property(TARGET ${target} APPEND PROPERTY
+                LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/libcuopt_exports.map")
+    endif ()
+endfunction()
+
 # Helper: apply compile options, RPATH, and common include paths to all cuOpt component libs
 function(cuopt_configure_component target)
     set_target_properties(${target} PROPERTIES
@@ -710,6 +753,7 @@ function(cuopt_configure_component target)
             CUDA_VISIBILITY_PRESET ${CUOPT_SYMBOL_VISIBILITY}
             VISIBILITY_INLINES_HIDDEN ${CUOPT_VISIBILITY_INLINES_HIDDEN}
     )
+    cuopt_hide_std_symbols(${target})
     target_compile_options(${target}
             PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUOPT_CXX_FLAGS}>"
             "$<$<COMPILE_LANGUAGE:CUDA>:${CUOPT_CUDA_FLAGS}>"
@@ -742,6 +786,24 @@ if(NOT _git_hash_result EQUAL 0 OR GIT_COMMIT_HASH STREQUAL "")
     set(GIT_COMMIT_HASH "unknown")
 endif()
 message("-- Building with GIT_COMMIT_HASH = '${GIT_COMMIT_HASH}'")
+# The hash is read at configure time: re-run configure when HEAD moves (checkout, commit, fetch
+# + detach), or an incremental build keeps reporting the hash of the last configure.
+foreach(_git_path HEAD logs/HEAD)
+  execute_process(
+          COMMAND git rev-parse --git-path ${_git_path}
+          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+          OUTPUT_VARIABLE _git_file
+          OUTPUT_STRIP_TRAILING_WHITESPACE
+          RESULT_VARIABLE _git_path_result
+          ERROR_QUIET
+  )
+  if(_git_path_result EQUAL 0 AND NOT _git_file STREQUAL "")
+    get_filename_component(_git_file "${_git_file}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    if(EXISTS "${_git_file}")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_git_file}")
+    endif()
+  endif()
+endforeach()
 
 configure_file(
         ${CMAKE_CURRENT_SOURCE_DIR}/src/utilities/build_info.hpp.in
@@ -806,6 +868,7 @@ set_target_properties(cuopt_client_objs
 add_library(cuopt_client SHARED $<TARGET_OBJECTS:cuopt_client_objs>)
 add_library(cuopt::cuopt_client ALIAS cuopt_client)
 add_library(cuopt::client ALIAS cuopt_client)
+cuopt_hide_std_symbols(cuopt_client)
 
 target_include_directories(cuopt_client
         PUBLIC
@@ -1069,7 +1132,7 @@ if (TARGET KaMinPar)
     add_dependencies(cuopt_mathopt_objs KaMinPar)
 endif ()
 
-add_library(cuopt_mathopt SHARED $<TARGET_OBJECTS:cuopt_mathopt_objs>)
+add_library(cuopt_mathopt SHARED $<TARGET_OBJECTS:cuopt_mathopt_objs> ${_cuopt_gtlu_objs})
 cuopt_configure_component(cuopt_mathopt)
 target_include_directories(cuopt_mathopt PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty"
@@ -1147,6 +1210,7 @@ if (BUILD_TESTS OR (BUILD_MIP_BENCHMARKS AND NOT BUILD_LP_ONLY) OR CUOPT_BUILD_S
             $<TARGET_OBJECTS:cuopt_client_objs>
             ${_cuopt_static_mathopt_objs}
             ${_cuopt_static_routing_objs}
+            ${_cuopt_gtlu_objs}
     )
     target_link_libraries(cuopt_static
             PUBLIC
@@ -1161,6 +1225,7 @@ if (BUILD_TESTS OR (BUILD_MIP_BENCHMARKS AND NOT BUILD_LP_ONLY) OR CUOPT_BUILD_S
             PRIVATE
             ${CUOPT_PRIVATE_CUDA_LIBS}
             nccl_external
+            ${CMAKE_DL_LIBS}
             $<$<BOOL:${CUOPT_ENABLE_GRPC}>:protobuf::libprotobuf>
             $<$<BOOL:${CUOPT_ENABLE_GRPC}>:gRPC::grpc++>
     )

@@ -1912,7 +1912,13 @@ bool flow_cover_generation_t<i_t, f_t>::normalize_row_side(
     const i_t j = row.index(k);
     if (is_slack_[j]) { continue; }
     const f_t coeff = negate_row ? -row.coeff(k) : row.coeff(k);
-    if (std::abs(coeff) <= coefficient_tol) { continue; }
+    if (std::abs(coeff) <= coefficient_tol) {
+      const f_t dropped_bound = coeff > 0.0 ? context.lp.lower[j] : context.lp.upper[j];
+      if (std::isfinite(dropped_bound)) {
+        b -= coeff * dropped_bound;
+        continue;
+      }
+    }
     if (flow_cover_is_zero_one_integer_variable(context, j)) {
       add_binary_coeff(j, coeff);
     } else {
@@ -2644,7 +2650,10 @@ i_t knapsack_generation_t<i_t, f_t>::generate_knapsack_cut(
     if (is_slack_[j]) {
       knapsack_inequality.vector.x[k] = 0.0;
     } else {
-      const f_t aj = knapsack_inequality.vector.x[k];
+      // rational_coefficients() makes the weights integers, but the scaled
+      // product can land an ulp off the integer it represents.
+      const f_t aj                    = std::round(knapsack_inequality.vector.x[k]);
+      knapsack_inequality.vector.x[k] = aj;
       if (aj < 0.0) {
         knapsack_inequality.rhs -= aj;
         knapsack_inequality.vector.x[k] *= -1.0;
@@ -2654,6 +2663,17 @@ i_t knapsack_generation_t<i_t, f_t>::generate_knapsack_cut(
       if (verbose) { settings.log.printf(" %g x%d +", knapsack_inequality.vector.x[k], j); }
       seperation_rhs += knapsack_inequality.vector.x[k];
     }
+  }
+  // The weights are integers, so the capacity beta can be replaced by floor(beta).
+  // Do it once, with a tolerance, so that a capacity that lands an ulp below the
+  // integer it represents (e.g. 2.9999999999999996 for 3) is not rounded down to
+  // the integer below. Otherwise a set of weight exactly 3 is accepted as a cover
+  // and the cover cut removes feasible points. Every later use of the capacity
+  // (separation, cover test, minimal cover, lifting) then sees the same value.
+  {
+    const f_t beta          = knapsack_inequality.rhs;
+    const f_t beta_tol      = 1e-9 * std::max(f_t(1), std::abs(beta));
+    knapsack_inequality.rhs = std::floor(beta + beta_tol);
   }
   if (verbose) { settings.log.printf(" <= %g\n", knapsack_inequality.rhs); }
   // seperation_rhs currently contains W.
@@ -3569,11 +3589,9 @@ void cut_generation_t<i_t, f_t>::prepare_fractional_sub_conflict_graph(
   // table, signal the task to stop extending and block until it finishes, so the
   // table is no longer mutated while we read it below. The wait must happen
   // unconditionally (even when the pointer is already non-null), otherwise we
-  // would race the still-running extension.
-  if (signal_extend_) {
-    signal_extend_->store(true, std::memory_order_release);
-#pragma omp taskwait depend(in : *signal_extend_)
-  }
+  // would race the still-running extension. It is not an OpenMP taskwait: that
+  // could give this thread a whole sub-MIP of the root heuristics to solve.
+  if (clique_build_) { clique_build_->finish(); }
 
   if (clique_table_ == nullptr) { return; }
   const bool has_probing_conflicts =
@@ -5783,7 +5801,7 @@ void complemented_mixed_integer_rounding_cut_t<i_t, f_t>::bound_substitution(
       // 0 <= v_j <= ub_star_j - lb_star_j
       transformed_upper_[j] = ub_star_[j] - lb_star_[j];
       transformed_xstar[j]  = xstar_j - lb_star_[j];
-      bound_changed_[j]     = (lb_star_[j] == 0.0) ? 0 : -1;
+      bound_changed_[j]     = (lb_variable_[j] == -1 && lb_star_[j] == 0.0) ? 0 : -1;
     } else if (has_finite_upper_bound) {
       // Use the upper bound
       // lb_star_j <= x_j <= ub_star_j
@@ -6074,15 +6092,7 @@ bool complemented_mixed_integer_rounding_cut_t<i_t, f_t>::
       cut.vector.x[k] = h(aj);
     }
     if (cut.vector.x[k] != cut.vector.x[k]) {
-      printf("cut.x[%d] %e != cut.x[%d] %e. aj %e beta %e var type %d\n",
-             k,
-             cut.vector.x[k],
-             k,
-             cut.vector.x[k],
-             aj,
-             beta,
-             static_cast<int>(var_types[j]));
-      exit(1);
+      return false;  // not a number: no cut
     }
   }
 

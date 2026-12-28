@@ -217,6 +217,9 @@ struct presolve_info_t {
   std::vector<i_t> free_variable_pairs;
   // Removed lower bounds
   std::vector<f_t> removed_lower_bounds;
+  // Columns with equal bounds, taken out after the lower bounds, and the columns that stayed
+  std::vector<i_t> fixed_variables;
+  std::vector<i_t> not_fixed_variables;
   // indices of the constraints in the original problem that remain in the presolved problem
   std::vector<i_t> remaining_constraints;
   // indices of the constraints in the original problem that have been removed in the presolved

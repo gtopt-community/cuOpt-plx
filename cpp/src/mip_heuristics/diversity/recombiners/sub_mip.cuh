@@ -14,6 +14,7 @@
 #include <dual_simplex/simplex_solver_settings.hpp>
 #include <dual_simplex/solve.hpp>
 #include <math_optimization/tic_toc.hpp>
+#include <mip_heuristics/crossover_settings.hpp>
 #include <pdlp/initial_scaling_strategy/initial_scaling.cuh>
 
 namespace cuopt::mathematical_optimization::mip {
@@ -104,17 +105,20 @@ class sub_mip_recombiner_t : public recombiner_t<i_t, f_t> {
       // Fill in the settings for branch and bound
       branch_and_bound_settings.time_limit = sub_mip_recombiner_config_t::sub_mip_time_limit;
       branch_and_bound_settings.print_presolve_stats = false;
+      copy_crossover_settings(context.settings, branch_and_bound_settings);
       branch_and_bound_settings.absolute_mip_gap_tol = context.settings.tolerances.absolute_mip_gap;
       branch_and_bound_settings.relative_mip_gap_tol = context.settings.tolerances.relative_mip_gap;
       branch_and_bound_settings.integer_tol = context.settings.tolerances.integrality_tolerance;
       branch_and_bound_settings.num_threads = 1;
-      branch_and_bound_settings.reliability_branching                    = 0;
-      branch_and_bound_settings.max_cut_passes                           = 0;
-      branch_and_bound_settings.clique_cuts                              = 0;
-      branch_and_bound_settings.zero_half_cuts                           = 0;
-      branch_and_bound_settings.inside_submip                            = 1;
-      branch_and_bound_settings.submip_settings.rins                     = 0;
-      branch_and_bound_settings.submip_settings.rens                     = 0;
+      branch_and_bound_settings.reliability_branching = 0;
+      branch_and_bound_settings.max_cut_passes        = 0;
+      branch_and_bound_settings.clique_cuts           = 0;
+      branch_and_bound_settings.zero_half_cuts        = 0;
+      branch_and_bound_settings.inside_submip         = 1;
+      branch_and_bound_settings.submip_settings.rins  = 0;
+      branch_and_bound_settings.submip_settings.rens  = 0;
+      branch_and_bound_settings.submip_settings.cpufj_lp_relaxation =
+        context.settings.submip_params.cpufj_lp_relaxation;
       branch_and_bound_settings.strong_branching_simplex_iteration_limit = 200;
       branch_and_bound_settings.solution_callback = [this](std::vector<f_t>& solution,
                                                            f_t objective) {

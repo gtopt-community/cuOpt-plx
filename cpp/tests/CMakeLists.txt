@@ -159,6 +159,25 @@ if(BUILD_TESTS)
   add_subdirectory(internal)
   add_subdirectory(qp)
   add_subdirectory(utilities)
+  # Slow tier, off by default: a plain ctest run does not include it (cpp/tests/slow/README.md)
+  if(CUOPT_SLOW_TESTS)
+    add_subdirectory(slow)
+  endif()
+
+  # std:: instantiations and the embedded TBB / KaMinPar stay out of the dynamic symbol tables
+  # (libcuopt_exports.map, applied on Linux without EXPORT_DEBUG_SYMBOLS)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT EXPORT_DEBUG_SYMBOLS)
+    foreach(lib IN ITEMS cuopt_mathopt cuopt_client cuopt_routing)
+      if(TARGET ${lib})
+        add_test(NAME ${lib}_hides_std_symbols
+                 COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/check_hidden_std_symbols.sh
+                         $<TARGET_FILE:${lib}>)
+        add_test(NAME ${lib}_has_no_test_hooks
+                 COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/check_no_test_hooks.sh
+                         $<TARGET_FILE:${lib}>)
+      endif()
+    endforeach()
+  endif()
 
   enable_testing()
 endif()

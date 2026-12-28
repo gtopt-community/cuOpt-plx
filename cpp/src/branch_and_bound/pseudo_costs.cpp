@@ -25,6 +25,9 @@
 
 #include <omp.h>
 
+#include <algorithm>
+#include <numeric>
+
 namespace cuopt::mathematical_optimization::mip {
 
 using simplex::basis_update_mpf_t;
@@ -299,9 +302,21 @@ f_t objective_upper_bound(const lp_problem_t<i_t, f_t>& lp, f_t upper_bound, f_t
   return cut_off;
 }
 
+// Which candidates get their LPs, and in which order. A task takes the next position of the order
+// until none is left or the LPs that have ended used up the total iteration limit. All of these
+// come before the position taken, so a candidate is only left out if the ones before it reach the
+// limit.
+template <typename i_t>
+struct strong_branching_queue_t {
+  std::vector<i_t> order;             // candidates, best estimate first if there is a limit
+  int64_t total_iteration_limit{-1};  // < 0: no limit
+  std::vector<int64_t> iterations;    // simplex iterations, by candidate
+  omp_atomic_t<i_t> next{0};          // next position of the order
+  omp_atomic_t<int64_t> total_iterations{0};
+};
+
 template <typename i_t, typename f_t>
-void strong_branch_helper(i_t start,
-                          i_t end,
+void strong_branch_helper(strong_branching_queue_t<i_t>& queue,
                           f_t start_time,
                           const lp_problem_t<i_t, f_t>& original_lp,
                           const simplex_solver_settings_t<i_t, f_t>& settings,
@@ -310,6 +325,9 @@ void strong_branch_helper(i_t start,
                           const std::vector<f_t>& root_soln,
                           const std::vector<variable_status_t>& root_vstatus,
                           const std::vector<f_t>& edge_norms,
+                          const std::vector<i_t>& basic_list,
+                          const std::vector<i_t>& nonbasic_list,
+                          const basis_update_mpf_t<i_t, f_t>& basis_factors,
                           f_t root_obj,
                           f_t upper_bound,
                           i_t iter_limit,
@@ -324,12 +342,24 @@ void strong_branch_helper(i_t start,
 {
   raft::common::nvtx::range scope("BB::strong_branch_helper");
   lp_problem_t child_problem = original_lp;
+  // Every child starts from the factors of the root basis; copies into the same object keep its
+  // memory.
+  basis_update_mpf_t<i_t, f_t> child_factors = basis_factors;
 
-  constexpr bool verbose = false;
-  f_t last_log           = tic();
-  i_t thread_id          = omp_get_thread_num();
-  for (i_t k = start; k < end; ++k) {
-    const i_t j = fractional[k];
+  constexpr bool verbose   = false;
+  f_t last_log             = tic();
+  i_t thread_id            = omp_get_thread_num();
+  const i_t num_candidates = static_cast<i_t>(queue.order.size());
+  while (true) {
+    const int64_t iterations_so_far = queue.total_iterations;
+    if (queue.total_iteration_limit >= 0 && iterations_so_far >= queue.total_iteration_limit) {
+      break;
+    }
+    const i_t position = queue.next++;
+    if (position >= num_candidates) { break; }
+    const i_t k             = queue.order[position];
+    const i_t j             = fractional[k];
+    int64_t both_iterations = 0;
 
     for (i_t branch = 0; branch < 2; branch++) {
       // Do the down branch
@@ -370,17 +400,26 @@ void strong_branch_helper(i_t start,
       i_t iter                               = 0;
       std::vector<variable_status_t> vstatus = root_vstatus;
       std::vector<f_t> child_edge_norms      = edge_norms;
+      std::vector<i_t> child_basic_list      = basic_list;
+      std::vector<i_t> child_nonbasic_list   = nonbasic_list;
       f_t child_work_estimate                = 0.0;
-      dual_status_t status                   = simplex::dual_phase2(2,
-                                                  0,
-                                                  lp_start_time,
-                                                  child_problem,
-                                                  child_settings,
-                                                  vstatus,
-                                                  solution,
-                                                  iter,
-                                                  child_edge_norms,
-                                                  child_work_estimate);
+      const bool initialize_basis            = false;
+      child_factors                          = basis_factors;
+      dual_status_t status                   = simplex::dual_phase2_with_advanced_basis(2,
+                                                                      0,
+                                                                      initialize_basis,
+                                                                      lp_start_time,
+                                                                      child_problem,
+                                                                      child_settings,
+                                                                      vstatus,
+                                                                      child_factors,
+                                                                      child_basic_list,
+                                                                      child_nonbasic_list,
+                                                                      solution,
+                                                                      iter,
+                                                                      child_edge_norms,
+                                                                      child_work_estimate);
+      both_iterations += iter;
 
       f_t obj = std::numeric_limits<f_t>::quiet_NaN();
       if (status == dual_status_t::DUAL_UNBOUNDED) {
@@ -392,7 +431,7 @@ void strong_branch_helper(i_t start,
       } else {
         settings.log.debug("Thread id %2d remaining %d variable %d branch %d status %d\n",
                            thread_id,
-                           end - 1 - k,
+                           num_candidates - 1 - position,
                            j,
                            branch,
                            status);
@@ -405,7 +444,7 @@ void strong_branch_helper(i_t start,
         if (verbose) {
           settings.log.printf("Thread id %2d remaining %d variable %d branch %d obj %e time %.2f\n",
                               thread_id,
-                              end - 1 - k,
+                              num_candidates - 1 - position,
                               j,
                               branch,
                               obj,
@@ -420,7 +459,7 @@ void strong_branch_helper(i_t start,
             "Thread id %2d remaining %d variable %d branch %d obj %e change down %e change up %e "
             "time %.2f\n",
             thread_id,
-            end - 1 - k,
+            num_candidates - 1 - position,
             j,
             branch,
             obj,
@@ -450,13 +489,15 @@ void strong_branch_helper(i_t start,
     }
     if (toc(start_time) > settings.time_limit) { break; }
 
+    queue.iterations[k] = both_iterations;
+    queue.total_iterations += both_iterations;
     const i_t completed = num_strong_branches_completed++;
 
     if (thread_id == 0 && toc(last_log) > 10) {
       last_log = tic();
       settings.log.printf("%d of %ld strong branches completed in %.1fs\n",
                           completed,
-                          fractional.size(),
+                          queue.order.size(),
                           toc(start_time));
     }
 
@@ -1036,6 +1077,8 @@ void strong_branching_reduced(const lp_problem_t<i_t, f_t>& original_lp,
   strong_branch_down.assign(fractional.size(), std::numeric_limits<f_t>::quiet_NaN());
   strong_branch_up.assign(fractional.size(), std::numeric_limits<f_t>::quiet_NaN());
   omp_atomic_t<i_t> num_strong_branches_completed = 0;
+  int64_t total_iterations                        = 0;
+  i_t num_evaluated                               = 0;
 
   const f_t elapsed_time = toc(start_time);
   if (elapsed_time > settings.time_limit) { return; }
@@ -1113,25 +1156,42 @@ void strong_branching_reduced(const lp_problem_t<i_t, f_t>& original_lp,
     }
 
     if (effective_batch_pdlp != 2) {
-      i_t n = std::min<i_t>(4 * settings.num_threads, fractional.size());
-// Here we are creating more tasks than the number of threads
-// such that they can be scheduled dynamically to the threads.
+      strong_branching_queue_t<i_t> queue;
+      queue.total_iteration_limit = settings.strong_branching_total_iteration_limit;
+      queue.iterations.assign(fractional.size(), 0);
+      queue.order.resize(fractional.size());
+      std::iota(queue.order.begin(), queue.order.end(), 0);
+
+      std::vector<f_t> estimate_down;
+      std::vector<f_t> estimate_up;
+      if (queue.total_iteration_limit >= 0) {
+        // The limit goes to the candidates that look best with a single pivot
+        estimate_down.assign(fractional.size(), 0.0);
+        estimate_up.assign(fractional.size(), 0.0);
+        initialize_pseudo_costs_with_estimate(original_lp,
+                                              settings,
+                                              root_vstatus,
+                                              root_solution,
+                                              basic_list,
+                                              nonbasic_list,
+                                              fractional,
+                                              pc.Arow,
+                                              basis_factors,
+                                              estimate_down,
+                                              estimate_up);
+        constexpr f_t eps = 1e-6;
+        auto score        = [&](i_t k) {
+          return std::max(estimate_down[k], eps) * std::max(estimate_up[k], eps);
+        };
+        std::stable_sort(queue.order.begin(), queue.order.end(), [&](i_t a, i_t b) {
+          return score(a) > score(b);
+        });
+      }
+
+      const i_t n = std::min<i_t>(settings.num_threads, fractional.size());
 #pragma omp taskloop num_tasks(n) default(shared) priority(CUOPT_DEFAULT_TASK_PRIORITY)
-      for (i_t k = 0; k < n; ++k) {
-        auto [start, end] = calculate_index_range(k, fractional.size(), n);
-
-        constexpr bool verbose = false;
-        if (verbose) {
-          settings.log.printf("Thread id %d task id %d start %d end %d. size %d\n",
-                              omp_get_thread_num(),
-                              k,
-                              start,
-                              end,
-                              end - start);
-        }
-
-        strong_branch_helper(start,
-                             end,
+      for (i_t t = 0; t < n; ++t) {
+        strong_branch_helper(queue,
                              start_time,
                              original_lp,
                              settings,
@@ -1140,6 +1200,9 @@ void strong_branching_reduced(const lp_problem_t<i_t, f_t>& original_lp,
                              root_solution.x,
                              root_vstatus,
                              edge_norms,
+                             basic_list,
+                             nonbasic_list,
+                             basis_factors,
                              root_obj,
                              upper_bound,
                              simplex_iteration_limit,
@@ -1152,6 +1215,28 @@ void strong_branching_reduced(const lp_problem_t<i_t, f_t>& original_lp,
                              sb_view,
                              num_strong_branches_completed);
       }
+
+      total_iterations = queue.total_iterations;
+      if (queue.total_iteration_limit >= 0) {
+        // How many LPs ran beyond the limit depends on the threads. Only the results up to the
+        // candidate that reaches it are used, so that the outcome does not. The others keep their
+        // estimate.
+        int64_t used = 0;
+        for (const i_t k : queue.order) {
+          if (used < queue.total_iteration_limit) {
+            used += queue.iterations[k];
+            ++num_evaluated;
+            continue;
+          }
+          dual_simplex_status_down[k] = dual_status_t::UNSET;
+          dual_simplex_status_up[k]   = dual_status_t::UNSET;
+          strong_branch_down[k]       = estimate_down[k];
+          strong_branch_up[k]         = estimate_up[k];
+        }
+        total_iterations = used;
+      } else {
+        num_evaluated = static_cast<i_t>(fractional.size());
+      }
       // DS done: signal PDLP to stop (time-limit or all work done) and wait
       if (effective_batch_pdlp == 1) { concurrent_halt.store(1); }
     }
@@ -1161,7 +1246,12 @@ void strong_branching_reduced(const lp_problem_t<i_t, f_t>& original_lp,
     }
   }
 
-  settings.log.printf("Strong branching completed in %.2fs\n", toc(strong_branching_start_time));
+  settings.log.printf(
+    "Strong branching completed in %.2fs, %ld simplex iterations for %d of %ld variables\n",
+    toc(strong_branching_start_time),
+    static_cast<long>(total_iterations),
+    num_evaluated,
+    fractional.size());
 
   constexpr bool verbose = false;
   if (verbose) {
@@ -1567,14 +1657,28 @@ i_t pseudo_costs_t<i_t, f_t>::reliable_variable_selection(
                                               reliability_branching_settings.lower_max_lp_iter,
                                               reliability_branching_settings.upper_max_lp_iter);
 
+  i_t limit_candidates   = std::numeric_limits<i_t>::max();
   i_t reliable_threshold = settings.reliability_branching;
   if (reliable_threshold < 0) {
-    const i_t max_threshold            = reliability_branching_settings.max_reliable_threshold;
-    const i_t min_threshold            = reliability_branching_settings.min_reliable_threshold;
-    const f_t iter_factor              = reliability_branching_settings.bnb_lp_factor;
-    const i_t iter_offset              = reliability_branching_settings.bnb_lp_offset;
-    const int64_t alpha                = iter_factor * branch_and_bound_lp_iters;
-    const int64_t max_reliability_iter = alpha + reliability_branching_settings.bnb_lp_offset;
+    const i_t max_threshold = reliability_branching_settings.max_reliable_threshold;
+    const i_t min_threshold = reliability_branching_settings.min_reliable_threshold;
+    const f_t iter_factor   = reliability_branching_settings.bnb_lp_factor;
+    // A limit set by the user only grows with the iterations of the node LPs, not with those of the
+    // root LP
+    const i_t user_limit = settings.reliability_branching_iteration_limit;
+    const bool has_limit = user_limit >= 0;
+    const int64_t iter_offset =
+      has_limit ? user_limit : reliability_branching_settings.bnb_lp_offset;
+    const int64_t node_lp_iters =
+      has_limit ? std::max<int64_t>(branch_and_bound_lp_iters - root_lp_iterations, 0)
+                : branch_and_bound_lp_iters;
+    const int64_t alpha                = iter_factor * node_lp_iters;
+    const int64_t max_reliability_iter = alpha + iter_offset;
+    if (has_limit) {
+      const int64_t left = max_reliability_iter - strong_branching_lp_iter;
+      limit_candidates   = static_cast<i_t>(
+        std::clamp<int64_t>(left / (2 * iter_limit_per_trial), 1, limit_candidates));
+    }
 
     f_t iter_fraction =
       (max_reliability_iter - strong_branching_lp_iter) / (strong_branching_lp_iter + 1.0);
@@ -1695,9 +1799,11 @@ i_t pseudo_costs_t<i_t, f_t>::reliable_variable_selection(
 
   const int num_tasks = std::max(max_num_tasks, 1);
   // If both batch PDLP and DS are used we double the max number of candidates
-  const i_t max_num_candidates = use_pdlp ? 2 * reliability_branching_settings.max_num_candidates
-                                          : reliability_branching_settings.max_num_candidates;
-  const i_t num_candidates     = std::min<size_t>(unreliable_list.size(), max_num_candidates);
+  const i_t max_num_candidates =
+    std::min(limit_candidates,
+             use_pdlp ? 2 * reliability_branching_settings.max_num_candidates
+                      : reliability_branching_settings.max_num_candidates);
+  const i_t num_candidates = std::min<size_t>(unreliable_list.size(), max_num_candidates);
 
   assert(max_num_candidates > 0);
   assert(num_candidates > 0);

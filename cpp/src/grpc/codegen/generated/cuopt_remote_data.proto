@@ -17,6 +17,7 @@ enum PDLPTerminationStatus {
   PDLP_TIME_LIMIT = 6;
   PDLP_CONCURRENT_LIMIT = 7;
   PDLP_PRIMAL_FEASIBLE = 8;
+  PDLP_UNBOUNDED_OR_INFEASIBLE = 9;
 }
 
 enum MIPTerminationStatus {
@@ -27,6 +28,8 @@ enum MIPTerminationStatus {
   MIP_UNBOUNDED = 4;
   MIP_TIME_LIMIT = 5;
   MIP_WORK_LIMIT = 6;
+  MIP_UNBOUNDED_OR_INFEASIBLE = 7;
+  MIP_NUMERICAL_ERROR = 8;
 }
 
 enum PDLPSolverMode {
@@ -267,6 +270,9 @@ message MIPSolverSettings {
   optional int32 zero_half_cuts = 52 [deprecated = true];
   optional int32 presolve_max_rounds = 53 [deprecated = true];
   optional int32 papilo_probing_max_badgesize = 54 [deprecated = true];
+  optional int32 root_bounds_max_rounds = 55 [deprecated = true];
+  optional int32 strong_branching_total_iteration_limit = 56 [deprecated = true];
+  optional int32 reliability_branching_iteration_limit = 57 [deprecated = true];
   // set_parameter() key/value store. Keys are the CUOPT_*
   // parameter strings; values are the textual form
   // set_parameter_from_string accepts. All or nothing, based

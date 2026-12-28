@@ -12,6 +12,7 @@
 #include <dual_simplex/user_problem.hpp>
 #include <linear_algebra/sparse_vector.hpp>
 #include <math_optimization/types.hpp>
+#include <utilities/background_build.hpp>
 
 #include <algorithm>
 #include <array>
@@ -33,7 +34,9 @@
 namespace cuopt::mathematical_optimization::mip {
 template <typename i_t, typename f_t>
 struct clique_table_t;
-}
+template <typename i_t, typename f_t>
+class probing_cache_t;
+}  // namespace cuopt::mathematical_optimization::mip
 
 namespace cuopt::mathematical_optimization::mip {
 
@@ -110,6 +113,14 @@ struct probing_implied_bound_t {
   std::vector<f_t> one_lower_bound;
   std::vector<f_t> one_upper_bound;
 };
+
+// Extract probing cache into CPU-only CSR struct for implied bounds cuts
+template <typename i_t, typename f_t>
+void extract_probing_implied_bounds(
+  const std::vector<i_t>& reverse_original_ids,
+  const simplex::user_problem_t<i_t, f_t>& branch_and_bound_problem,
+  const probing_cache_t<i_t, f_t>& probing_cache,
+  probing_implied_bound_t<i_t, f_t>& probing_implied_bound);
 
 template <typename i_t, typename f_t>
 struct inequality_t {
@@ -838,14 +849,14 @@ class cut_generation_t {
                    const simplex::user_problem_t<i_t, f_t>& user_problem,
                    const probing_implied_bound_t<i_t, f_t>& probing_implied_bound,
                    std::shared_ptr<mip::clique_table_t<i_t, f_t>>& clique_table,
-                   omp_atomic_t<bool>* signal_extend = nullptr)
+                   background_build_t* clique_build = nullptr)
     : cut_pool_(cut_pool),
       knapsack_generation_(lp, settings, Arow, new_slacks, var_types),
       flow_cover_generation_(lp, settings, Arow, new_slacks),
       user_problem_(user_problem),
       probing_implied_bound_(probing_implied_bound),
       clique_table_(clique_table),
-      signal_extend_(signal_extend)
+      clique_build_(clique_build)
   {
   }
 
@@ -945,7 +956,7 @@ class cut_generation_t {
   // The background clique-table task publishes into the branch-and-bound owner's shared pointer.
   // Keep a live reference so the synchronized cut pass consumes the published table.
   std::shared_ptr<mip::clique_table_t<i_t, f_t>>& clique_table_;
-  omp_atomic_t<bool>* signal_extend_{nullptr};
+  background_build_t* clique_build_{nullptr};
   fractional_conflict_subgraph_t<i_t, f_t> sub_cg_;
 };
 

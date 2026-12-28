@@ -108,6 +108,20 @@ cuopt_int_t cuOptGetVersion(cuopt_int_t* version_major,
                             cuopt_int_t* version_patch);
 
 /**
+ * @brief Get the revision of the gtopt fork of cuOpt (cuOpt-plx).
+ *
+ * The fork has the version number of the cuOpt release that it is based on. A program that also
+ * runs with that release looks this function up with dlsym: it does not exist there, nor in
+ * revisions before 5.
+ *
+ * @param[out] revision - A pointer to a cuopt_int_t that will contain the revision, such as 6 for
+ * the tag gtopt-26.10.1-plx.6.
+ *
+ * @return A status code indicating success or failure.
+ */
+cuopt_int_t cuOptGetForkRevision(cuopt_int_t* revision);
+
+/**
  * @brief Read an optimization problem from an MPS, QPS, or LP file.
  *
  * The file format is dispatched on the filename extension
@@ -865,6 +879,30 @@ typedef void (*cuOptLogCallback)(const char* message, void* user_data);
 cuopt_int_t cuOptSetLogCallback(cuOptSolverSettings settings,
                                 cuOptLogCallback callback,
                                 void* user_data);
+
+/**
+ * @brief Register a flag that interrupts an LP solve when it becomes non-zero.
+ *
+ * The flag belongs to the caller, who may set it from another thread (or a
+ * signal handler) while cuOptSolve runs; cuOpt only reads it. Barrier,
+ * crossover, the simplex methods and PDLP poll it at the points where they
+ * poll their own time limit. An interrupted solve returns
+ * CUOPT_TERMINATION_STATUS_INTERRUPTED; an interrupted barrier returns its
+ * current or best saved iterate when it passes the relaxed acceptance
+ * (fallback tolerances, as a suboptimal solution), and
+ * an interrupted crossover the barrier point it started from. A factorization
+ * already running in cuDSS finishes first. The search of a MIP solve ignores the
+ * flag; only the repair of its final point stops on it.
+ *
+ * The flag must stay valid until cuOptSolve returns. A flag that is 0 changes
+ * nothing. Pass NULL to remove it.
+ *
+ * @param[in] settings The solver settings object.
+ * @param[in] flag     Pointer to the caller's flag, or NULL to clear.
+ *
+ * @return A status code indicating success or failure.
+ */
+cuopt_int_t cuOptSetInterruptFlag(cuOptSolverSettings settings, const int* flag);
 
 /**
  * @brief Type of callback for receiving incumbent MIP solutions with user context.

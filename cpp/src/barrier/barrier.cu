@@ -5,20 +5,25 @@
  */
 /* clang-format on */
 
+#include <barrier/adat_shift.hpp>
 #include <barrier/augmented_matvec.cuh>
 #include <barrier/barrier.hpp>
+#include <utilities/user_interrupt.hpp>
 
 #include <barrier/conjugate_gradient.hpp>
 #include <barrier/csr_kkt_build.cuh>
 #include <barrier/cusparse_info.hpp>
 #include <barrier/cusparse_view.hpp>
 #include <barrier/device_sparse_matrix.cuh>
+#include <barrier/infeasibility_certificate.hpp>
 #include <barrier/iterative_refinement.hpp>
 #include <barrier/pinned_host_allocator.hpp>
+#include <barrier/row_violation.hpp>
 #include <barrier/saved_iterate.hpp>
 #include <barrier/second_order_cone_kernels.cuh>
 #include <barrier/sparse_cholesky.cuh>
 #include <barrier/sparse_matrix_kernels.cuh>
+#include <barrier/stopping_criterion.hpp>
 #include <linear_algebra/dense_matrix.hpp>
 #include <linear_algebra/dense_vector.hpp>
 
@@ -64,6 +69,7 @@
 #include <cub/device/device_transform.cuh>
 
 #include <cstdio>
+#include <cstdlib>
 
 namespace cuopt::mathematical_optimization::barrier {
 
@@ -771,7 +777,7 @@ class iteration_data_t {
           find_dense_columns(
             lp.A, settings, dense_columns_unordered, n_dense_rows, max_row_nz, estimated_nz_AAT);
         }
-        if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) { return; }
+        if (cuopt::halt_requested(settings)) { return; }
 #ifdef PRINT_INFO
         for (i_t j : dense_columns_unordered) {
           settings.log.printf("Dense column %6d\n", j);
@@ -847,7 +853,7 @@ class iteration_data_t {
       if (n_upper_bounds > 0 || (has_Q && !use_augmented)) { inv_diag.sqrt(inv_sqrt_diag); }
     }
 
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) { return; }
+    if (cuopt::halt_requested(settings)) { return; }
 
     // AD only feeds ADAT; the augmented path derives A^T on device instead.
     if (!use_augmented) {
@@ -911,7 +917,7 @@ class iteration_data_t {
       RAFT_CHECK_CUDA(handle_ptr->get_stream().get());
     }
 
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) { return; }
+    if (cuopt::halt_requested(settings)) { return; }
     {
       raft::common::nvtx::range scope("Barrier: LP Data: Cholesky init");
       i_t factorization_size =
@@ -921,7 +927,7 @@ class iteration_data_t {
         handle_ptr, settings_, factorization_size);
       chol->set_positive_definite(false);
     }
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) { return; }
+    if (cuopt::halt_requested(settings)) { return; }
     {
       raft::common::nvtx::range scope("Barrier: LP Data: symbolic analysis");
       // Perform symbolic analysis
@@ -932,14 +938,15 @@ class iteration_data_t {
           // Build the sparsity pattern of the augmented system
           form_augmented(augmented_form_t::build);
         }
-        if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) { return; }
+        if (cuopt::halt_requested(settings)) { return; }
         symbolic_status = chol->analyze(device_augmented);
       } else {
         {
           raft::common::nvtx::range form_scope("Barrier: LP Data: form ADAT");
+          is_starting_point_factor = Q.n == 0 && !has_cones();
           form_adat(true);
         }
-        if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) { return; }
+        if (cuopt::halt_requested(settings)) { return; }
         symbolic_status = chol->analyze(device_ADAT);
       }
     }
@@ -999,9 +1006,10 @@ class iteration_data_t {
     if (use_augmented) {
       form_augmented(augmented_form_t::reset_for_reuse);
     } else {
+      is_starting_point_factor = Q.n == 0 && !has_cones();
       form_adat(false);
     }
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) { return false; }
+    if (cuopt::halt_requested(settings_)) { return false; }
 
     // Drop the last iterate's numeric factor and residual history; keep symbolic analysis.
     has_factorization                      = false;
@@ -1298,7 +1306,7 @@ class iteration_data_t {
                          });
       RAFT_CHECK_CUDA(stream_view_.get());
     }
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) { return; }
+    if (cuopt::halt_requested(settings_)) { return; }
     if (first_call) {
       raft::common::nvtx::range scope("Barrier: Form ADAT: cusparse init");
       // With no dense columns AD == A, so CSC(A^T) is the CSR(A) the SpGEMM needs and
@@ -1329,12 +1337,35 @@ class iteration_data_t {
         return;
       }
     }
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) { return; }
+    if (cuopt::halt_requested(settings_)) { return; }
 
     {
       raft::common::nvtx::range scope("Barrier: Form ADAT: ADAT multiply");
       multiply_kernels<i_t, f_t>(handle_ptr, device_ADAT, spgemm_info());
       handle_ptr->sync_stream();
+    }
+    // Factor only: the residuals and the refinement use A D A' itself (gpu_adat_multiply)
+    const f_t shift_setting  = resolve_adat_shift<f_t>(settings_.barrier_adat_diagonal_shift);
+    const f_t relative_shift = is_starting_point_factor ? f_t(0) : shift_setting;
+    if (relative_shift > 0 || adat_diagonal_shift > 0) {
+      raft::common::nvtx::range scope("Barrier: Form ADAT: diagonal shift");
+      thrust::for_each_n(rmm::exec_policy(stream_view_),
+                         thrust::make_counting_iterator<i_t>(0),
+                         m,
+                         [span_rows = cuopt::make_span(device_ADAT.row_start),
+                          span_cols = cuopt::make_span(device_ADAT.j),
+                          span_x    = cuopt::make_span(device_ADAT.x),
+                          relative_shift,
+                          absolute_shift = adat_diagonal_shift] __device__(i_t i) {
+                           for (i_t p = span_rows[i]; p < span_rows[i + 1]; ++p) {
+                             if (span_cols[p] == i) {
+                               span_x[p] =
+                                 shifted_adat_diagonal(span_x[p], relative_shift, absolute_shift);
+                               return;
+                             }
+                           }
+                         });
+      RAFT_CHECK_CUDA(stream_view_.get());
     }
 
     auto adat_nnz       = device_ADAT.row_start.element(device_ADAT.m, handle_ptr->get_stream());
@@ -1344,6 +1375,9 @@ class iteration_data_t {
       settings_.log.printf("ADAT time                   : %.2fs\n", adat_time);
       settings_.log.printf("ADAT nonzeros               : %.2e\n",
                            static_cast<float64_t>(adat_nnz));
+      settings_.log.printf("ADAT diagonal shift         : %.1e%s\n",
+                           static_cast<float64_t>(shift_setting),
+                           settings_.barrier_adat_diagonal_shift < 0 ? " (automatic)" : "");
       settings_.log.printf(
         "ADAT density                : %.2f\n",
         static_cast<float64_t>(adat_nnz) /
@@ -1423,9 +1457,7 @@ class iteration_data_t {
           dense_vector_t<i_t, f_t> M_col(AD.m);
           solve_status = chol->solve(U_col, M_col);
           if (solve_status != 0) { return solve_status; }
-          if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
-            return CONCURRENT_HALT_RETURN;
-          }
+          if (cuopt::halt_requested(settings_)) { return CONCURRENT_HALT_RETURN; }
           M.set_column(k, M_col);
 
           if (debug) {
@@ -1442,9 +1474,7 @@ class iteration_data_t {
         for (i_t k = 0; k < n_dense_columns; k++) {
           AD_dense.transpose_multiply(
             1.0, M.values.data() + k * M.m, 0.0, H.values.data() + k * H.m);
-          if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
-            return CONCURRENT_HALT_RETURN;
-          }
+          if (cuopt::halt_requested(settings_)) { return CONCURRENT_HALT_RETURN; }
         }
 
         dense_vector_t<i_t, f_t> e(n_dense_columns);
@@ -1785,6 +1815,10 @@ class iteration_data_t {
     solution.user_objective     = user_objective;
     solution.l2_primal_residual = primal_residual;
     solution.l2_dual_residual   = dual_residual_norm;
+    if (Q.n == 0) {
+      solution.user_dual_objective =
+        compute_user_objective(lp, b.inner_product(y) - restrict_u_.inner_product(v));
+    }
   }
 
   void find_dense_columns(const csc_matrix_t<i_t, f_t>& A,
@@ -1843,7 +1877,7 @@ class iteration_data_t {
     std::sort(column_nz_permutation.begin(),
               column_nz_permutation.end(),
               [&column_nz](i_t i, i_t j) { return column_nz[i] < column_nz[j]; });
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) { return; }
+    if (cuopt::halt_requested(settings)) { return; }
 
     // We then compute the exact sparsity pattern for columns of A whose where
     // the number of nonzeros is less than a threshold. This part can be done
@@ -1874,7 +1908,7 @@ class iteration_data_t {
     // The best way to do that is to have A stored in CSR format.
     csr_matrix_t<i_t, f_t> A_row(0, 0, 0);
     A.to_compressed_row(A_row);
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) { return; }
+    if (cuopt::halt_requested(settings)) { return; }
 
     std::vector<i_t> histogram(m + 1, 0);
     for (i_t j = 0; j < n; j++) {
@@ -1946,7 +1980,7 @@ class iteration_data_t {
         delta_nz[j] +=
           fill;  // Capture contributions from A(:, j). j will be encountered multiple times
       }
-      if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) { return; }
+      if (cuopt::halt_requested(settings)) { return; }
     }
 
     int64_t sparse_nz_C = 0;
@@ -1986,7 +2020,7 @@ class iteration_data_t {
           delta_nz[j] + static_cast<int64_t>(
                           fill_estimate));  // Capture the estimated fill associated with column j
       }
-      if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) { return; }
+      if (cuopt::halt_requested(settings)) { return; }
     }
 
     int64_t estimated_nz_C = 0;
@@ -2004,7 +2038,7 @@ class iteration_data_t {
     std::sort(permutation.begin(), permutation.end(), [&delta_nz](i_t i, i_t j) {
       return delta_nz[i] < delta_nz[j];
     });
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) { return; }
+    if (cuopt::halt_requested(settings)) { return; }
 
     // Now we make a forward pass and compute the number of nonzeros in C
     // assuming we had included column j
@@ -2033,6 +2067,7 @@ class iteration_data_t {
     // Forward pass again to pick up the dense columns
     columns_to_remove.reserve(n);
     f_t total_nz_estimate = cumulative_nonzeros[n - 1];
+    f_t removed_nonzeros  = 0;
     for (i_t k = 1; k < n; k++) {
       const i_t j     = permutation[k];
       i_t col_nz      = A.col_start[j + 1] - A.col_start[j];
@@ -2050,9 +2085,25 @@ class iteration_data_t {
           j);
 #endif
         columns_to_remove.push_back(j);
+        removed_nonzeros += cumulative_nonzeros[k] - cumulative_nonzeros[k - 1];
       }
     }
+
+    // Every column taken out costs a solve per factorization, and the sparse part can be close to
+    // singular where A*A^T is not. That is worth it only when A*A^T is much smaller without them.
+    if (columns_to_remove.empty()) { return; }
+    const f_t remaining_nonzeros = total_nz_estimate - removed_nonzeros;
+    const bool take_out = total_nz_estimate > dense_column_min_reduction * remaining_nonzeros;
+    settings.log.printf(
+      "Dense column candidates     : %d, %s (estimated nonzeros %.2e, without %.2e)\n",
+      static_cast<i_t>(columns_to_remove.size()),
+      take_out ? "taken out" : "kept",
+      total_nz_estimate,
+      remaining_nonzeros);
+    if (!take_out) { columns_to_remove.clear(); }
   }
+
+  static constexpr f_t dense_column_min_reduction = 4;
 
   template <typename AllocatorA, typename AllocatorB>
   void scatter_upper_bounds(const dense_vector_t<i_t, f_t, AllocatorA>& y,
@@ -2379,6 +2430,17 @@ class iteration_data_t {
 
   std::unique_ptr<sparse_cholesky_base_t<i_t, f_t>> chol;
 
+  // Diagonal shift added to A D A' when it is formed: 0 until a failed search direction is
+  // retried (adat_retry_shift)
+  f_t adat_diagonal_shift{0};
+  // The factor of a linear program's starting point has no relative shift. D is 1 or 1/2 there, so
+  // no pivot gets lost, but with dependent rows the shift acts like a tiny pivot of its own: on
+  // rocI-4-11 (220 dependent rows) the starting point got columns 1e14 times larger than without
+  // it, and the solve ended in a numerical error.
+  bool is_starting_point_factor{false};
+  // Proximal term of a linear program's search direction on A D A' (lp_primal_proximal_term)
+  f_t primal_proximal{0};
+
   bool has_factorization;
   bool has_solve_info;
   i_t num_factorizations;
@@ -2652,6 +2714,13 @@ int barrier_solver_t<i_t, f_t>::initial_point(iteration_data_t<i_t, f_t>& data)
 #endif
   } else {
     status = data.chol->factorize(data.device_ADAT);
+    if (status != 0 && status != CONCURRENT_HALT_RETURN && data.is_starting_point_factor &&
+        resolve_adat_shift<f_t>(data.settings_.barrier_adat_diagonal_shift) > 0) {
+      settings.log.printf("Initial factorization failed: trying the ADAT diagonal shift\n");
+      data.is_starting_point_factor = false;
+      data.form_adat();
+      status = data.chol->factorize(data.device_ADAT);
+    }
   }
   if (status == CONCURRENT_HALT_RETURN) { return CONCURRENT_HALT_RETURN; }
   if (status != 0) {
@@ -3149,6 +3218,17 @@ i_t barrier_solver_t<i_t, f_t>::gpu_compute_search_direction(iteration_data_t<i_
       }
       RAFT_CHECK_CUDA(stream_view_.get());
 
+      if (data.primal_proximal > f_t(0)) {
+        const f_t rho = data.primal_proximal;
+        cub::DeviceTransform::Transform(
+          data.d_diag_.data(),
+          data.d_diag_.data(),
+          data.d_diag_.size(),
+          [rho] HD(f_t diag) { return diag + rho; },
+          stream_view_.get());
+        RAFT_CHECK_CUDA(stream_view_.get());
+      }
+
       // inv_diag and h = A*inv_diag*... are only used for the ADAT solve path.
       cub::DeviceTransform::Transform(
         data.d_diag_.data(),
@@ -3176,9 +3256,7 @@ i_t barrier_solver_t<i_t, f_t>::gpu_compute_search_direction(iteration_data_t<i_
       // Check halt after form_augmented (synchronous) and before factorize (~1s).
       // If halt was set while form_augmented ran, we catch it here and skip the
       // expensive factorization entirely.
-      if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-        return CONCURRENT_HALT_RETURN;
-      }
+      if (cuopt::halt_requested(settings)) { return CONCURRENT_HALT_RETURN; }
       {
         raft::common::nvtx::range fun_scope("Barrier: factorize");
         status = data.chol->factorize(data.device_augmented);
@@ -3196,9 +3274,7 @@ i_t barrier_solver_t<i_t, f_t>::gpu_compute_search_direction(iteration_data_t<i_
       // Check halt after form_adat (synchronous) and before factorize (~1s).
       // If halt was set while form_adat ran, we catch it here and skip the
       // expensive Cholesky factorization entirely.
-      if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-        return CONCURRENT_HALT_RETURN;
-      }
+      if (cuopt::halt_requested(settings)) { return CONCURRENT_HALT_RETURN; }
       {
         raft::common::nvtx::range fun_scope("Barrier: factorize");
         status = data.chol->factorize(data.device_ADAT);
@@ -3411,11 +3487,12 @@ i_t barrier_solver_t<i_t, f_t>::gpu_compute_search_direction(iteration_data_t<i_
       f_t y_residual_norm = device_vector_norm_inf<i_t, f_t>(data.d_y_residual_, stream_view_);
       max_residual        = std::max(max_residual, y_residual_norm);
       if (y_residual_norm > 1e-2) {
+        const f_t h_norm = device_vector_norm_inf<i_t, f_t>(data.d_h_, stream_view_);
         settings.log.printf(
           "Residual norm (||ADAT*dy - h|| = %.2e) indicates a large factorization error "
           "relative to || h || = %.2e\n",
           y_residual_norm,
-          device_vector_norm_inf<i_t, f_t>(data.d_h_, stream_view_));
+          h_norm);
       }
       if (y_residual_norm > 1e4) { return -1; }
     }
@@ -4375,11 +4452,53 @@ void barrier_solver_t<i_t, f_t>::compute_residual_norms_mu_and_objective(
 }
 
 template <typename i_t, typename f_t>
+iterate_residuals_t<f_t> barrier_solver_t<i_t, f_t>::fallback_tolerances() const
+{
+  const iterate_residuals_t<f_t> relaxed{settings.barrier_relaxed_feasibility_tol,
+                                         settings.barrier_relaxed_optimality_tol,
+                                         settings.barrier_relaxed_complementarity_tol,
+                                         settings.barrier_relaxed_relative_objective_gap_tol};
+  return criterion_.has_value() ? criterion_->fallback(relaxed) : relaxed;
+}
+
+// Says which criterion the returned solution meets, in the log and in the solution
+template <typename i_t, typename f_t>
+void barrier_solver_t<i_t, f_t>::report_stopping_criterion(
+  const iterate_residuals_t<f_t>& residuals, lp_solution_t<i_t, f_t>& solution) const
+{
+  solution.relative_objective_gap = residuals.objective_gap;
+  if (!criterion_.has_value()) { return; }
+  const double gap = residuals.objective_gap;
+  if (criterion_->converged(residuals)) {
+    solution.stopping_criterion = CUOPT_LP_STOPPING_CRITERION_REQUESTED;
+    settings.log.printf(
+      "Stopping criterion met: requested precision (relative objective gap %.1e)\n", gap);
+  } else if (criterion_->meets_default(residuals)) {
+    solution.stopping_criterion = CUOPT_LP_STOPPING_CRITERION_DEFAULT;
+    settings.log.printf(
+      "Stopping criterion met: default precision (1e-8); the requested precision was not "
+      "reached (relative objective gap %.1e)\n",
+      gap);
+  } else {
+    solution.stopping_criterion = CUOPT_LP_STOPPING_CRITERION_RELAXED;
+    const auto fallback         = fallback_tolerances();
+    settings.log.printf(
+      "Stopping criterion met: relaxed tolerances only (primal %.1e dual %.1e complementarity "
+      "%.1e); the requested precision was not reached (relative objective gap %.1e)\n",
+      fallback.primal,
+      fallback.dual,
+      fallback.complementarity,
+      gap);
+  }
+}
+
+template <typename i_t, typename f_t>
 lp_status_t barrier_solver_t<i_t, f_t>::check_for_suboptimal_solution(
   iteration_data_t<i_t, f_t>& data,
   f_t start_time,
   i_t iter,
   f_t& primal_objective,
+  f_t dual_objective,
   f_t& primal_residual_norm,
   f_t& dual_residual_norm,
   f_t& complementarity_residual_norm,
@@ -4391,12 +4510,99 @@ lp_status_t barrier_solver_t<i_t, f_t>::check_for_suboptimal_solution(
   lp_solution_t<i_t, f_t>& solution)
 {
   raft::common::nvtx::range fun_scope("Barrier: check_for_suboptimal_solution");
-  bool small_gap = (!data.has_cones() && data.Q.n == 0) ||
-                   relative_objective_gap < settings.barrier_relaxed_relative_objective_gap_tol;
-  if (relative_primal_residual < settings.barrier_relaxed_feasibility_tol &&
-      relative_dual_residual < settings.barrier_relaxed_optimality_tol &&
-      relative_complementarity_residual < settings.barrier_relaxed_complementarity_tol &&
-      small_gap && primal_objective == primal_objective) {
+  const auto fallback = fallback_tolerances();
+  // Once an iterate had the default precision the best saved one is returned: it is at least as
+  // good as the current one.
+  const bool prefer_saved = criterion_.has_value() && criterion_->default_met();
+  // The gap is checked here for an LP too. With small relative residuals the gap of an LP is
+  // small, unless a row is violated far beyond what the norm of b lets the relative primal
+  // residual show: an infeasible LP whose dual objective diverges then looked like a
+  // suboptimal solution with a relative gap of 1. For an LP the gap tolerance has a floor
+  // (relaxed_objective_gap_tolerance): a tight relative_gap_tolerance refused good iterates.
+  const f_t gap_tol =
+    relaxed_objective_gap_tolerance(fallback.objective_gap, !data.has_cones() && data.Q.n == 0);
+  // Second, independent condition: no single row or bound violated beyond the relaxed primal
+  // tolerance relative to its own right-hand side. The gap only catches a violated row when
+  // the dual diverges; the caller reads the primal point.
+  std::vector<i_t> is_free(lp.num_cols, 0);
+  for (i_t j : presolve_info.direct_free_variables) {
+    is_free[j] = 1;
+  }
+  const bool linear_program = !data.has_cones() && data.Q.n == 0;
+  auto acceptance_gap       = [&](f_t primal, f_t dual) {
+    return barrier_relative_objective_gap(
+      primal, dual, lp.obj_scale, lp.obj_constant, linear_program);
+  };
+  auto acceptable = [&](std::span<const f_t> x, f_t gap, const char* which) {
+    const auto violation = largest_row_violation<i_t, f_t>(lp.A, lp.rhs, lp.upper, is_free, x);
+    const f_t worst      = violation.relative;
+    const bool rows_ok   = worst <= fallback.primal;
+    const bool gap_ok    = gap < gap_tol;
+    settings.log.printf(
+      "Relaxed acceptance (%s iterate): relative objective gap %.1e (%s), worst row %.1e "
+      "(%s), tolerances %.1e / %.1e, worst row absolute %.1e\n",
+      which,
+      gap,
+      gap_ok ? "ok" : "too large",
+      worst,
+      rows_ok ? "ok" : "too large",
+      double(gap_tol),
+      double(fallback.primal),
+      double(violation.absolute));
+    return relaxed_iterate_acceptable(gap, worst, gap_tol, f_t(fallback.primal));
+  };
+  f_t primal_objective_save = data.c.inner_product(data.x_save);
+  f_t dual_objective_save =
+    data.b.inner_product(data.y_save) - data.restrict_u_.inner_product(data.v_save);
+  if (data.Q.n > 0) {
+    dense_vector_t<i_t, f_t> Qx_save(data.Q.n);
+    dense_vector_t<i_t, f_t> x_save_host(data.Q.n);
+    std::copy(data.x_save.begin(), data.x_save.begin() + data.Q.n, x_save_host.begin());
+    matrix_vector_multiply(data.Q, 1.0, x_save_host, 0.0, Qx_save);
+    f_t quad_objective = 0.5 * x_save_host.inner_product(Qx_save);
+    primal_objective_save += quad_objective;
+    dual_objective_save -= quad_objective;
+  }
+
+  f_t objective_gap_save, relative_objective_gap_save;
+  compute_objective_gap(lp,
+                        primal_objective_save,
+                        dual_objective_save,
+                        objective_gap_save,
+                        relative_objective_gap_save);
+  // the gap of the stopping criterion (user objectives for an LP), as the loop logged it
+  relative_objective_gap_save = acceptance_gap(primal_objective_save, dual_objective_save);
+  auto saved_acceptable       = [&]() {
+    return data.relative_primal_residual_save < fallback.primal &&
+           data.relative_dual_residual_save < fallback.dual &&
+           data.relative_complementarity_residual_save < fallback.complementarity &&
+           acceptable(std::span<const f_t>(data.x_save.data(), data.x_save.size()),
+                      relative_objective_gap_save,
+                      "saved");
+  };
+  // The last steps of a failing solve can move away from the solution: the current iterate of a
+  // linear program is not returned in place of a better saved one
+  const bool return_saved = !prefer_saved && linear_program && criterion_.has_value() &&
+                            criterion_->is_better({data.relative_primal_residual_save,
+                                                   data.relative_dual_residual_save,
+                                                   data.relative_complementarity_residual_save,
+                                                   relative_objective_gap_save},
+                                                  {relative_primal_residual,
+                                                   relative_dual_residual,
+                                                   relative_complementarity_residual,
+                                                   relative_objective_gap}) &&
+                            saved_acceptable();
+  bool current_ok = !prefer_saved && !return_saved && relative_primal_residual < fallback.primal &&
+                    relative_dual_residual < fallback.dual &&
+                    relative_complementarity_residual < fallback.complementarity &&
+                    primal_objective == primal_objective;
+  if (current_ok) {
+    std::vector<f_t> x_host(data.d_x_.size());
+    raft::copy(x_host.data(), data.d_x_.data(), data.d_x_.size(), stream_view_);
+    stream_view_.sync();
+    current_ok = acceptable(x_host, acceptance_gap(primal_objective, dual_objective), "current");
+  }
+  if (current_ok) {
     raft::copy(data.x.data(), data.d_x_.data(), data.d_x_.size(), stream_view_);
     raft::copy(data.y.data(), data.d_y_.data(), data.d_y_.size(), stream_view_);
     raft::copy(data.z.data(), data.d_z_.data(), data.d_z_.size(), stream_view_);
@@ -4423,38 +4629,17 @@ lp_status_t barrier_solver_t<i_t, f_t>::check_for_suboptimal_solution(
                         relative_complementarity_residual);
     settings.log.printf(
       "Objective gap        (abs/rel): %8.2e/%8.2e\n", objective_gap, relative_objective_gap);
+    report_stopping_criterion({relative_primal_residual,
+                               relative_dual_residual,
+                               relative_complementarity_residual,
+                               relative_objective_gap},
+                              solution);
     settings.log.printf("\n");
     return lp_status_t::OPTIMAL;  // TODO: Barrier should probably have a separate suboptimal
                                   // status
   }
 
-  f_t primal_objective_save = data.c.inner_product(data.x_save);
-  f_t dual_objective_save =
-    data.b.inner_product(data.y_save) - data.restrict_u_.inner_product(data.v_save);
-  if (data.Q.n > 0) {
-    dense_vector_t<i_t, f_t> Qx_save(data.Q.n);
-    dense_vector_t<i_t, f_t> x_save_host(data.Q.n);
-    std::copy(data.x_save.begin(), data.x_save.begin() + data.Q.n, x_save_host.begin());
-    matrix_vector_multiply(data.Q, 1.0, x_save_host, 0.0, Qx_save);
-    f_t quad_objective = 0.5 * x_save_host.inner_product(Qx_save);
-    primal_objective_save += quad_objective;
-    dual_objective_save -= quad_objective;
-  }
-
-  f_t objective_gap_save, relative_objective_gap_save;
-  compute_objective_gap(lp,
-                        primal_objective_save,
-                        dual_objective_save,
-                        objective_gap_save,
-                        relative_objective_gap_save);
-  bool small_gap_save =
-    (!data.has_cones() && data.Q.n == 0) ||
-    relative_objective_gap_save < settings.barrier_relaxed_relative_objective_gap_tol;
-
-  if (data.relative_primal_residual_save < settings.barrier_relaxed_feasibility_tol &&
-      data.relative_dual_residual_save < settings.barrier_relaxed_optimality_tol &&
-      data.relative_complementarity_residual_save < settings.barrier_relaxed_complementarity_tol &&
-      small_gap_save) {
+  if (return_saved || saved_acceptable()) {
     settings.log.printf("Restoring previous solution\n");
     data.restore_saved_iterate();
     data.to_solution(lp,
@@ -4480,6 +4665,11 @@ lp_status_t barrier_solver_t<i_t, f_t>::check_for_suboptimal_solution(
     settings.log.printf("Objective gap        (abs/rel): %8.2e/%8.2e\n",
                         objective_gap_save,
                         relative_objective_gap_save);
+    report_stopping_criterion({data.relative_primal_residual_save,
+                               data.relative_dual_residual_save,
+                               data.relative_complementarity_residual_save,
+                               relative_objective_gap_save},
+                              solution);
     settings.log.printf("\n");
     return lp_status_t::OPTIMAL;  // TODO: Barrier should probably have a separate suboptimal
                                   // status
@@ -4496,11 +4686,63 @@ lp_status_t barrier_solver_t<i_t, f_t>::check_for_suboptimal_solution(
 }
 
 template <typename i_t, typename f_t>
+infeasibility_evidence_t barrier_solver_t<i_t, f_t>::primal_infeasibility_evidence(
+  iteration_data_t<i_t, f_t>& data, f_t& reach)
+{
+  raft::common::nvtx::range fun_scope("Barrier: primal infeasibility certificate");
+  std::vector<f_t> x(data.d_x_.size());
+  std::vector<f_t> y(data.d_y_.size());
+  std::vector<i_t> is_free(lp.num_cols, 0);
+  raft::copy(x.data(), data.d_x_.data(), data.d_x_.size(), stream_view_);
+  raft::copy(y.data(), data.d_y_.data(), data.d_y_.size(), stream_view_);
+  stream_view_.sync();
+  for (i_t j : presolve_info.direct_free_variables) {
+    is_free[j] = 1;
+  }
+  if (!implied_upper_ready_) {
+    implied_upper_ =
+      implied_upper_bounds<i_t, f_t>(lp.A, lp.rhs, lp.upper, is_free, settings.primal_tol);
+    implied_upper_ready_ = true;
+  }
+  const auto certificate =
+    check_primal_infeasibility_certificate<i_t, f_t>(lp.A,
+                                                     lp.rhs,
+                                                     lp.upper,
+                                                     is_free,
+                                                     x,
+                                                     y,
+                                                     settings.primal_tol,
+                                                     f_t(infeasibility_certificate_box),
+                                                     implied_upper_);
+  // A ray that leans on the box around the iterate proves nothing about a remote solution
+  const auto evidence = classify(certificate);
+  reach               = box_reach(certificate);
+  settings.log.printf(
+    "Infeasibility certificate: value %.2e, activity %.2e (box %.2e), threshold %.2e: %s "
+    "(B* %.1e); largest columns %lld %.1e, %lld %.1e, %lld %.1e\n",
+    certificate.value,
+    certificate.activity,
+    certificate.box_activity,
+    certificate.threshold,
+    evidence == infeasibility_evidence_t::proven          ? "verified"
+    : evidence == infeasibility_evidence_t::box_dependent ? "depends on the box"
+                                                          : "not verified",
+    reach,
+    certificate.largest[0].first,
+    certificate.largest[0].second,
+    certificate.largest[1].first,
+    certificate.largest[1].second,
+    certificate.largest[2].first,
+    certificate.largest[2].second);
+  return evidence;
+}
+
+template <typename i_t, typename f_t>
 lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
                                                                lp_solution_t<i_t, f_t>& solution,
                                                                iteration_data_t<i_t, f_t>& data)
 {
-  if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
+  if (cuopt::halt_requested(settings)) {
     settings.log.printf("Barrier solver halted\n");
     return lp_status_t::CONCURRENT_LIMIT;
   }
@@ -4537,12 +4779,13 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
       settings.log.printf("Adaptive regularization enabled\n");
     }
 
-    i_t initial_status = initial_point(data);
+    i_t initial_status            = initial_point(data);
+    data.is_starting_point_factor = false;
     if (toc(start_time) > settings.time_limit) {
       settings.log.printf("Barrier time limit exceeded\n");
       return lp_status_t::TIME_LIMIT;
     }
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
+    if (cuopt::halt_requested(settings)) {
       settings.log.printf("Barrier solver halted\n");
       return lp_status_t::CONCURRENT_LIMIT;
     }
@@ -4598,11 +4841,18 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
     f_t relative_dual_residual   = dual_residual_norm / (1.0 + norm_c);
     f_t relative_complementarity_residual =
       complementarity_residual_norm /
-      (1.0 + std::min(std::abs(user_primal_objective), std::abs(primal_objective)));
+      relative_complementarity_denominator(
+        user_primal_objective, primal_objective, !data.has_cones() && data.Q.n == 0);
 
     f_t objective_gap, relative_objective_gap;
     compute_objective_gap(
       lp, primal_objective, dual_objective, objective_gap, relative_objective_gap);
+    // A linear program's gap is relative to its user objective (barrier_relative_objective_gap)
+    relative_objective_gap = barrier_relative_objective_gap(primal_objective,
+                                                            dual_objective,
+                                                            lp.obj_scale,
+                                                            lp.obj_constant,
+                                                            !data.has_cones() && data.Q.n == 0);
 
     data.w_save = data.w;
     data.x_save = data.x;
@@ -4610,7 +4860,49 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
     data.v_save = data.v;
     data.z_save = data.z;
 
+    const bool needs_objective_gap = data.has_cones() || data.Q.n > 0;
+    criterion_.emplace(iterate_residuals_t<f_t>{settings.barrier_relative_feasibility_tol,
+                                                settings.barrier_relative_optimality_tol,
+                                                settings.barrier_relative_complementarity_tol,
+                                                settings.barrier_relative_objective_gap_tol},
+                       needs_objective_gap,
+                       settings.barrier_check_objective_gap);
+    if (criterion_->checks_objective_gap()) {
+      settings.log.printf(
+        "Barrier tolerances          : primal %.1e dual %.1e complementarity %.1e objective gap "
+        "%.1e\n",
+        settings.barrier_relative_feasibility_tol,
+        settings.barrier_relative_optimality_tol,
+        settings.barrier_relative_complementarity_tol,
+        settings.barrier_relative_objective_gap_tol);
+    } else {
+      settings.log.printf(
+        "Barrier tolerances          : primal %.1e dual %.1e complementarity %.1e objective gap "
+        "not checked\n",
+        settings.barrier_relative_feasibility_tol,
+        settings.barrier_relative_optimality_tol,
+        settings.barrier_relative_complementarity_tol);
+    }
+    f_t primal_proximal = 0;  // the largest value of data.primal_proximal
+    if (!data.use_augmented && !needs_objective_gap) {
+      primal_proximal =
+        lp_primal_proximal_term(f_t(settings.barrier_primal_proximal),
+                                std::span<const f_t>(data.b.data(), data.b.size()),
+                                std::span<const f_t>(lp.upper.data(), lp.upper.size()),
+                                std::span<const f_t>(data.c.data(), data.c.size()));
+      settings.log.printf("Primal proximal term        : %.1e\n",
+                          static_cast<double>(primal_proximal));
+      data.primal_proximal = primal_proximal;
+    }
+
     i_t iter = 0;
+    // Every return reports the iterations run, a failed solve too (numerical error, infeasible,
+    // limits: they reported 0 iterations)
+    struct report_iterations_t {
+      lp_solution_t<i_t, f_t>& solution;
+      const i_t& iter;
+      ~report_iterations_t() { solution.iterations = iter; }
+    } report_iterations{solution, iter};
     settings.log.printf("\n");
     settings.log.printf(
       "                  Objective                         Infeasibility        Time\n");
@@ -4643,14 +4935,116 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
                            ? settings.barrier_primal_regularization
                            : (data.has_cones() ? 1e-8 : 1e-6);
 
+    // Primal infeasibility certificate (LP only): the argument relies on x being
+    // restricted by bounds alone.
+    const bool detect_infeasibility =
+      settings.barrier_infeasibility_detection && data.Q.n == 0 && !data.has_cones();
+
+    // A limit, once an iterate had the default precision, still returns the best one: asking for
+    // more precision never gives less than the default.
+    auto at_limit = [&](lp_status_t status) {
+      if (!criterion_->default_met()) { return status; }
+      return check_for_suboptimal_solution(data,
+                                           start_time,
+                                           iter,
+                                           primal_objective,
+                                           dual_objective,
+                                           primal_residual_norm,
+                                           dual_residual_norm,
+                                           complementarity_residual_norm,
+                                           objective_gap,
+                                           relative_primal_residual,
+                                           relative_dual_residual,
+                                           relative_complementarity_residual,
+                                           relative_objective_gap,
+                                           solution);
+    };
+
+    // User interrupt (cuOptSetInterruptFlag): an acceptable iterate is left in `solution`, but the
+    // status says INTERRUPTED, never OPTIMAL, so the caller knows the solve did not finish.
+    auto interrupted = [&]() {
+      settings.log.printf("Barrier interrupted by the user at iteration %d\n", iter);
+      // Unlike the time limit, an interrupt hands back the current or best saved iterate whenever
+      // it passes the relaxed acceptance (fallback tolerances), not only after the default
+      // precision was reached: the caller asked for whatever point the solve has.
+      solution.has_interrupted_iterate =
+        check_for_suboptimal_solution(data,
+                                      start_time,
+                                      iter,
+                                      primal_objective,
+                                      dual_objective,
+                                      primal_residual_norm,
+                                      dual_residual_norm,
+                                      complementarity_residual_norm,
+                                      objective_gap,
+                                      relative_primal_residual,
+                                      relative_dual_residual,
+                                      relative_complementarity_residual,
+                                      relative_objective_gap,
+                                      solution) == lp_status_t::OPTIMAL;
+      return lp_status_t::INTERRUPTED;
+    };
+
+    box_dependent_stall_t<f_t> box_stall;
+    // Retries of a failed search direction in the current iteration (normal equations only)
+    int direction_retries = 0;
+    direction_retry_budget_t retry_budget;
+    auto retry_direction = [&](const char* step) {
+      if (data.use_augmented || direction_retries >= max_direction_retries) { return false; }
+      if (const auto limit = retry_budget.limit(); limit != direction_retry_limit_t::none) {
+        settings.log.printf(
+          "Search direction failed (%s step) in iteration %d: no retry, limit of %s reached "
+          "(%d iterations in a row retried, %d retries in this solve; limits %d and %d)\n",
+          step,
+          iter + 1,
+          to_string(limit),
+          retry_budget.consecutive_iterations,
+          retry_budget.total_retries,
+          max_consecutive_retried_iterations,
+          max_total_direction_retries);
+        return false;
+      }
+      retry_budget.retried();
+      const f_t relative       = f_t(adat_retry_shift(direction_retries));
+      const f_t scale          = device_vector_norm_inf<i_t, f_t>(data.device_ADAT.x, stream_view_);
+      data.adat_diagonal_shift = relative * std::max(f_t(1), scale);
+      ++direction_retries;
+      settings.log.printf(
+        "Search direction failed (%s step) in iteration %d: refactoring ADAT with diagonal shift "
+        "%.2e (%.0e x max |ADAT| %.2e), retry %d of %d\n",
+        step,
+        iter + 1,
+        double(data.adat_diagonal_shift),
+        double(relative),
+        double(scale),
+        direction_retries,
+        max_direction_retries);
+      data.has_factorization = false;
+      data.has_solve_info    = false;
+      return true;
+    };
+    shifted_stall_t<f_t> shifted_stall;
+    const auto direction_failure_hook = barrier_test_hooks.direction_failure;
+    int injected_direction_failures   = 0;
+    int injected_iteration            = -1;
+    residual_divergence_t<f_t> primal_divergence;
+    residual_divergence_t<f_t> dual_divergence;
+    const auto dual_growth_hook = barrier_test_hooks.dual_residual_growth;
+    if (dual_growth_hook.active()) {
+      settings.log.printf(
+        "Dual residual multiplied by %g per iteration from iteration %d (test hook)\n",
+        dual_growth_hook.factor,
+        dual_growth_hook.iteration);
+    }
     while (iter < iteration_limit) {
       raft::common::nvtx::range fun_scope("Barrier: iteration");
 
       if (toc(start_time) > settings.time_limit) {
         settings.log.printf("Barrier time limit exceeded\n");
-        return lp_status_t::TIME_LIMIT;
+        return at_limit(lp_status_t::TIME_LIMIT);
       }
-      if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
+      if (cuopt::user_interrupt_requested(settings.user_interrupt)) { return interrupted(); }
+      if (cuopt::halt_requested(settings)) {
         settings.log.printf("Barrier solver halted\n");
         return lp_status_t::CONCURRENT_LIMIT;
       }
@@ -4667,17 +5061,20 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
         status =
           gpu_compute_search_direction(data, dual_perturb, primal_perturb, max_affine_residual);
       }
-      if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
+      if (cuopt::user_interrupt_requested(settings.user_interrupt)) { return interrupted(); }
+      if (cuopt::halt_requested(settings)) {
         settings.log.printf("Barrier solver halted\n");
         return lp_status_t::CONCURRENT_LIMIT;
       }
 
+      if (status < 0 && retry_direction("affine")) { continue; }
       if (status < 0) {
         settings.log.printf("Search direction computation failed (affine step)\n");
         return check_for_suboptimal_solution(data,
                                              start_time,
                                              iter,
                                              primal_objective,
+                                             dual_objective,
                                              primal_residual_norm,
                                              dual_residual_norm,
                                              complementarity_residual_norm,
@@ -4690,9 +5087,10 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
       }
       if (toc(start_time) > settings.time_limit) {
         settings.log.printf("Barrier time limit exceeded\n");
-        return lp_status_t::TIME_LIMIT;
+        return at_limit(lp_status_t::TIME_LIMIT);
       }
-      if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
+      if (cuopt::user_interrupt_requested(settings.user_interrupt)) { return interrupted(); }
+      if (cuopt::halt_requested(settings)) {
         settings.log.printf("Barrier solver halted\n");
         return lp_status_t::CONCURRENT_LIMIT;
       }
@@ -4711,16 +5109,34 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
         status =
           gpu_compute_search_direction(data, dual_perturb, primal_perturb, max_corrector_residual);
       }
-      if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
+      if (cuopt::user_interrupt_requested(settings.user_interrupt)) { return interrupted(); }
+      if (cuopt::halt_requested(settings)) {
         settings.log.printf("Barrier solver halted\n");
         return lp_status_t::CONCURRENT_LIMIT;
       }
+      const bool inject_failure =
+        direction_failure_hook.fails_in(iter + 1) &&
+        (!direction_failure_hook.shifted_factor_only ||
+         resolve_adat_shift<f_t>(data.settings_.barrier_adat_diagonal_shift) > 0);
+      if (inject_failure) {
+        if (injected_iteration != iter + 1) {
+          injected_iteration          = iter + 1;
+          injected_direction_failures = 0;
+        }
+      }
+      if (inject_failure && injected_direction_failures < direction_failure_hook.count) {
+        ++injected_direction_failures;
+        settings.log.printf("Corrector direction failure injected (test hook)\n");
+        status = -1;
+      }
+      if (status < 0 && retry_direction("corrector")) { continue; }
       if (status < 0) {
         settings.log.printf("Search direction computation failed (corrector step)\n");
         return check_for_suboptimal_solution(data,
                                              start_time,
                                              iter,
                                              primal_objective,
+                                             dual_objective,
                                              primal_residual_norm,
                                              dual_residual_norm,
                                              complementarity_residual_norm,
@@ -4735,9 +5151,10 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
       data.has_solve_info    = false;
       if (toc(start_time) > settings.time_limit) {
         settings.log.printf("Barrier time limit exceeded\n");
-        return lp_status_t::TIME_LIMIT;
+        return at_limit(lp_status_t::TIME_LIMIT);
       }
-      if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
+      if (cuopt::user_interrupt_requested(settings.user_interrupt)) { return interrupted(); }
+      if (cuopt::halt_requested(settings)) {
         settings.log.printf("Barrier solver halted\n");
         return lp_status_t::CONCURRENT_LIMIT;
       }
@@ -4747,6 +5164,17 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
       compute_primal_dual_step_length(data, settings.barrier_step_scale, step_primal, step_dual);
 
       compute_next_iterate(data, settings.barrier_step_scale, step_primal, step_dual);
+      direction_retries = 0;
+      retry_budget.iteration_done();
+      if (data.adat_diagonal_shift > 0) {
+        // The direction of this iteration succeeded: the next factor is unshifted again, and
+        // a later failure starts over at the smallest shift
+        settings.log.printf(
+          "Search direction recovered in iteration %d: ADAT diagonal shift %.2e removed\n",
+          iter + 1,
+          double(data.adat_diagonal_shift));
+        data.adat_diagonal_shift = 0;
+      }
 
       compute_residual_norms_mu_and_objective(data,
                                               primal_residual_norm,
@@ -4756,15 +5184,36 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
                                               primal_objective,
                                               dual_objective);
 
+      if (primal_proximal > f_t(0)) {
+        data.primal_proximal =
+          limited_proximal_term(primal_proximal,
+                                dual_residual_norm,
+                                settings.barrier_relative_optimality_tol * (f_t(1) + norm_c),
+                                device_vector_norm_inf<i_t, f_t>(data.d_dx_, stream_view_));
+        if (data.primal_proximal < primal_proximal) {
+          settings.log.debug("Primal proximal term %.1e in iteration %d\n",
+                             static_cast<double>(data.primal_proximal),
+                             iter + 2);
+        }
+      }
+
       f_t user_primal_objective = compute_user_objective(lp, primal_objective);
       relative_primal_residual  = primal_residual_norm / (1.0 + norm_b);
-      relative_dual_residual    = dual_residual_norm / (1.0 + norm_c);
+      relative_dual_residual =
+        dual_growth_hook.apply(iter + 1, dual_residual_norm / (1.0 + norm_c));
       relative_complementarity_residual =
         complementarity_residual_norm /
-        (1.0 + std::min(std::abs(user_primal_objective), std::abs(primal_objective)));
+        relative_complementarity_denominator(
+          user_primal_objective, primal_objective, !data.has_cones() && data.Q.n == 0);
 
       compute_objective_gap(
         lp, primal_objective, dual_objective, objective_gap, relative_objective_gap);
+      // A linear program's gap is relative to its user objective (barrier_relative_objective_gap)
+      relative_objective_gap = barrier_relative_objective_gap(primal_objective,
+                                                              dual_objective,
+                                                              lp.obj_scale,
+                                                              lp.obj_constant,
+                                                              !data.has_cones() && data.Q.n == 0);
 
       if (data.has_cones() && !data.use_high_accuracy_ir && relative_primal_residual < 1e-6 &&
           relative_dual_residual < 1e-6 && relative_complementarity_residual < 1e-6) {
@@ -4779,16 +5228,13 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
                                                      data.relative_dual_residual_save,
                                                      data.relative_complementarity_residual_save,
                                                      data.relative_objective_gap_save};
-      const iterate_residuals_t<f_t> relaxed_tolerances{
-        settings.barrier_relaxed_feasibility_tol,
-        settings.barrier_relaxed_optimality_tol,
-        settings.barrier_relaxed_complementarity_tol,
-        settings.barrier_relaxed_relative_objective_gap_tol};
-      if (should_save_iterate(current_residuals,
-                              saved_residuals,
-                              relaxed_tolerances,
-                              data.has_cones() || data.Q.n > 0) &&
-          std::isfinite(primal_objective) && std::isfinite(dual_objective)) {
+      const bool linear_program = !data.has_cones() && data.Q.n == 0;
+      const bool save_iterate =
+        linear_program
+          ? is_within_tolerances(current_residuals, fallback_tolerances(), false) &&
+              criterion_->is_better(current_residuals, saved_residuals)
+          : should_save_iterate(current_residuals, saved_residuals, fallback_tolerances(), true);
+      if (save_iterate && std::isfinite(primal_objective) && std::isfinite(dual_objective)) {
         settings.log.debug(
           "Saving solution at iter %d: feasibility %.2e, optimality %.2e, complementarity "
           "%.2e\n",
@@ -4825,6 +5271,7 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
                                              start_time,
                                              iter,
                                              primal_objective,
+                                             dual_objective,
                                              primal_residual_norm,
                                              dual_residual_norm,
                                              complementarity_residual_norm,
@@ -4849,11 +5296,8 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
       bool dual_feasible   = relative_dual_residual < settings.barrier_relative_optimality_tol;
       bool small_gap =
         relative_complementarity_residual < settings.barrier_relative_complementarity_tol;
-      bool small_objective_gap =
-        (!data.has_cones() && data.Q.n == 0) ||
-        relative_objective_gap < settings.barrier_relative_objective_gap_tol;
 
-      converged = primal_feasible && dual_feasible && small_gap && small_objective_gap;
+      converged = criterion_->converged(current_residuals);
 
       if (converged) {
         settings.log.printf("\n");
@@ -4871,12 +5315,26 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
                             relative_complementarity_residual);
         settings.log.printf(
           "Objective gap        (abs/rel): %8.2e/%8.2e\n", objective_gap, relative_objective_gap);
+        report_stopping_criterion(current_residuals, solution);
         settings.log.printf("\n");
         raft::copy(data.x.data(), data.d_x_.data(), data.d_x_.size(), stream_view_);
         raft::copy(data.y.data(), data.d_y_.data(), data.d_y_.size(), stream_view_);
         raft::copy(data.z.data(), data.d_z_.data(), data.d_z_.size(), stream_view_);
         raft::copy(data.v.data(), data.d_v_.data(), data.d_v_.size(), stream_view_);
         stream_view_.sync();
+        if (!data.has_cones() && data.Q.n == 0) {
+          // The criterion divides by 1 + || b ||: say how far a single row is from its own side
+          std::vector<i_t> is_free(lp.num_cols, 0);
+          for (i_t j : presolve_info.direct_free_variables) {
+            is_free[j] = 1;
+          }
+          const auto worst = largest_row_violation<i_t, f_t>(
+            lp.A, lp.rhs, lp.upper, is_free, std::span<const f_t>(data.x.data(), data.x.size()));
+          settings.log.printf(
+            "Worst row violation (abs/relative to its own right-hand side): %.1e/%.1e\n",
+            static_cast<double>(worst.absolute),
+            static_cast<double>(worst.relative));
+        }
         data.to_solution(lp,
                          iter,
                          primal_objective,
@@ -4887,6 +5345,94 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
         return lp_status_t::OPTIMAL;
       }
 
+      if (detect_infeasibility && dual_objective_diverges(primal_objective, dual_objective)) {
+        f_t reach           = 0;
+        const auto evidence = primal_infeasibility_evidence(data, reach);
+        if (evidence == infeasibility_evidence_t::proven) {
+          settings.log.printf(
+            "Primal infeasible: verified in %d iterations and %.3fs\n", iter, toc(start_time));
+          return lp_status_t::INFEASIBLE;
+        }
+        if (box_stall.update(evidence, relative_primal_residual)) {
+          settings.log.printf(
+            "Infeasibility likely, certificate depends on the %.0e box (B* = %.1e): no progress "
+            "in %d iterations, stopped in %d iterations and %.3fs\n",
+            double(infeasibility_certificate_box),
+            reach,
+            box_dependent_stall_t<f_t>::window,
+            iter,
+            toc(start_time));
+          return lp_status_t::NUMERICAL_ISSUES;
+        }
+      } else {
+        box_stall.interrupt();
+      }
+
+      criterion_->update(current_residuals);
+      const bool shifted_factor_stalls =
+        !data.use_augmented &&
+        resolve_adat_shift<f_t>(data.settings_.barrier_adat_diagonal_shift) > 0 &&
+        shifted_stall.update(criterion_->worst_ratio(current_residuals));
+      if (criterion_->stagnated() || shifted_factor_stalls) {
+        settings.log.printf(
+          "No progress toward the requested precision in %d iterations\n",
+          shifted_factor_stalls
+            ? static_cast<int>(shifted_stall_t<f_t>::window)
+            : static_cast<int>(stopping_criterion_t<f_t>::max_iterations_without_progress));
+        return check_for_suboptimal_solution(data,
+                                             start_time,
+                                             iter,
+                                             primal_objective,
+                                             dual_objective,
+                                             primal_residual_norm,
+                                             dual_residual_norm,
+                                             complementarity_residual_norm,
+                                             objective_gap,
+                                             relative_primal_residual,
+                                             relative_dual_residual,
+                                             relative_complementarity_residual,
+                                             relative_objective_gap,
+                                             solution);
+      }
+
+      // A residual that keeps growing far above its best value: the search directions are no
+      // longer accurate and more iterations only move away. Stop as infeasible when the
+      // certificate verifies, else with the best saved iterate or a numerical error.
+      const bool primal_diverges = primal_divergence.update(relative_primal_residual);
+      const bool dual_diverges   = dual_divergence.update(relative_dual_residual);
+      if (primal_diverges || dual_diverges) {
+        const auto& diverging = dual_diverges ? dual_divergence : primal_divergence;
+        settings.log.printf(
+          "%s residual diverging (%.2e, best %.2e) in %d iterations and %.3fs\n",
+          dual_diverges ? "Dual" : "Primal",
+          double(dual_diverges ? relative_dual_residual : relative_primal_residual),
+          double(diverging.best()),
+          iter,
+          toc(start_time));
+        if (detect_infeasibility) {
+          f_t reach = 0;
+          if (primal_infeasibility_evidence(data, reach) == infeasibility_evidence_t::proven) {
+            settings.log.printf(
+              "Primal infeasible: verified in %d iterations and %.3fs\n", iter, toc(start_time));
+            return lp_status_t::INFEASIBLE;
+          }
+        }
+        return check_for_suboptimal_solution(data,
+                                             start_time,
+                                             iter,
+                                             primal_objective,
+                                             dual_objective,
+                                             primal_residual_norm,
+                                             dual_residual_norm,
+                                             complementarity_residual_norm,
+                                             objective_gap,
+                                             relative_primal_residual,
+                                             relative_dual_residual,
+                                             relative_complementarity_residual,
+                                             relative_objective_gap,
+                                             solution);
+      }
+
       // Check if the solution is getting worse
       if (data.Q.n > 0 &&
           ((!primal_feasible &&
@@ -4894,14 +5440,15 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
            (!dual_feasible && relative_dual_residual > 100 * data.relative_dual_residual_save) ||
            (!small_gap && relative_complementarity_residual >
                             10000 * data.relative_complementarity_residual_save))) {
-        if (data.relative_primal_residual_save < settings.barrier_relaxed_feasibility_tol &&
-            data.relative_dual_residual_save < settings.barrier_relaxed_optimality_tol &&
-            data.relative_complementarity_residual_save <
-              settings.barrier_relaxed_complementarity_tol) {
+        const auto fallback = fallback_tolerances();
+        if (data.relative_primal_residual_save < fallback.primal &&
+            data.relative_dual_residual_save < fallback.dual &&
+            data.relative_complementarity_residual_save < fallback.complementarity) {
           return check_for_suboptimal_solution(data,
                                                start_time,
                                                iter,
                                                primal_objective,
+                                               dual_objective,
                                                primal_residual_norm,
                                                dual_residual_norm,
                                                complementarity_residual_norm,
@@ -4913,6 +5460,10 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
                                                solution);
         }
       }
+    }
+    if (criterion_->default_met()) {
+      settings.log.printf("Barrier iteration limit reached\n");
+      return at_limit(lp_status_t::ITERATION_LIMIT);
     }
     raft::copy(data.x.data(), data.d_x_.data(), data.d_x_.size(), stream_view_);
     raft::copy(data.y.data(), data.d_y_.data(), data.d_y_.size(), stream_view_);
@@ -4928,6 +5479,41 @@ lp_status_t barrier_solver_t<i_t, f_t>::barrier_advanced_solve(f_t start_time,
                      solution);
     return lp_status_t::ITERATION_LIMIT;
   }
+}
+
+// The shift of the factorized A D A' (adat_shift.hpp) makes the search directions reliable, but on
+// a few LPs the solve without it is the one that ends. When a solve with the shift ends in a
+// numerical error it is run once more from the start without the shift. The first solve left no
+// point then, so the result of the second one is never worse. It depends on the status only, not
+// on time, and the symbolic factorization is kept.
+template <typename i_t, typename f_t>
+lp_status_t barrier_solver_t<i_t, f_t>::solve_with_shift_retry(f_t start_time,
+                                                               lp_solution_t<i_t, f_t>& solution,
+                                                               iteration_data_t<i_t, f_t>& data)
+{
+  const lp_status_t status = barrier_advanced_solve(start_time, solution, data);
+  const f_t shift          = resolve_adat_shift<f_t>(settings.barrier_adat_diagonal_shift);
+  if (!retry_without_adat_shift(status == lp_status_t::NUMERICAL_ISSUES,
+                                data.use_augmented,
+                                data.indefinite_Q || data.symbolic_status != 0,
+                                shift) ||
+      cuopt::halt_requested(settings)) {
+    return status;
+  }
+  settings.log.printf(
+    "\nBarrier ended in a numerical error with the ADAT diagonal shift %.1e: solving once more "
+    "without the shift\n",
+    static_cast<double>(shift));
+  simplex_solver_settings_t<i_t, f_t> without_shift = settings;
+  without_shift.barrier_adat_diagonal_shift         = f_t(adat_shift_off);
+  data.adat_diagonal_shift                          = 0;
+  if (!data.reset_iterate_state(without_shift)) {
+    return cuopt::halt_requested(settings) ? lp_status_t::CONCURRENT_LIMIT : status;
+  }
+  const lp_status_t retry_status = barrier_advanced_solve(start_time, solution, data);
+  settings.log.printf("Barrier without the ADAT diagonal shift: %s\n",
+                      lp_status_to_string(retry_status).c_str());
+  return retry_status;
 }
 
 template <typename i_t, typename f_t>
@@ -4976,7 +5562,7 @@ lp_status_t barrier_solver_t<i_t, f_t>::solve_with_cache(
       return lp_status_t::NUMERICAL_ISSUES;
     }
 
-    lp_status_t status = barrier_advanced_solve(start_time, solution, *owned_data);
+    lp_status_t status = solve_with_shift_retry(start_time, solution, *owned_data);
     return store_or_clear_cache(cache, owned_data, status);
   } catch (const raft::cuda_error& e) {
     settings.log.printf("Error in barrier_solver_t: %s\n", e.what());
@@ -5044,7 +5630,7 @@ lp_status_t barrier_solver_t<i_t, f_t>::solve(
                                                               settings,
                                                               std::move(device_A_),
                                                               std::move(device_Q_));
-    lp_status_t status = barrier_advanced_solve(start_time, solution, *owned_data);
+    lp_status_t status = solve_with_shift_retry(start_time, solution, *owned_data);
     return store_or_clear_cache(cache, owned_data, status);
   } catch (const raft::cuda_error& e) {
     settings.log.printf("Error in barrier_solver_t: %s\n", e.what());

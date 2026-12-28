@@ -7,15 +7,17 @@
 
 #include <math_optimization/tic_toc.hpp>
 
-#include <sys/time.h>
+#include <chrono>
 
 namespace cuopt::mathematical_optimization {
 
+// Seconds on the steady (monotonic) clock. The solvers' time limits are differences of tic()
+// values; on the wall clock (gettimeofday) a clock adjustment while a solve runs (NTP step, a
+// WSL clock resync after the host slept) moved them: a 6 s MIP solve reported
+// "Explored 0 nodes in 499.26s" and stopped at its 60 s time limit.
 double tic()
 {
-  struct timeval time;
-  gettimeofday(&time, 0);
-  return time.tv_sec + 1e-6 * time.tv_usec;
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 double toc(double start)

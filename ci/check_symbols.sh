@@ -91,6 +91,22 @@ for pattern in "${patterns[@]}"; do
     fi
 done
 
+# std:: template instantiations (WEAK, so the checks above skip them) and the embedded TBB /
+# KaMinPar must not be exported either: the dynamic linker would bind the library's own calls
+# to a host executable's copies, built with another libstdc++ / -std, and
+# libcuopt would run the host's std::format. cpp/libcuopt_exports.map makes them local.
+echo "Checking for exported std:: / tbb:: / kaminpar:: symbols, WEAK included..."
+std_exports="$(
+    readelf --dyn-syms --wide "${LIBRARY}" \
+        | awk '$7 != "UND" && $8 ~ /^_ZN?K?[RO]?St|^_ZNK?3tbb|^_ZNK?8kaminpar/ { print $8 }' \
+        | sed 's/@.*//'
+)"
+if [[ -n "${std_exports}" ]]; then
+    c++filt <<< "${std_exports}" | sed -n '1,20p'
+    echo "ERROR: ${LIBRARY} exports $(wc -l <<< "${std_exports}") std:: / tbb:: / kaminpar:: symbols."
+    failed=1
+fi
+
 # Required public API symbols that must stay exported. This is a small stability
 # anchor (core C API lifecycle entrypoints), not an exhaustive list: without it,
 # a library whose visibility was over-tightened so the public API is entirely

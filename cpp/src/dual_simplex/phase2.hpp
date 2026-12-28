@@ -169,4 +169,24 @@ void compute_initial_nonbasic_end(const std::vector<i_t>& basic_mark,
                                   csr_matrix_t<i_t, f_t>& Arow,
                                   std::vector<i_t>& nonbasic_end);
 
+namespace phase2 {
+
+// After a refactorization: y = B^{-T} c_B and z = c - A'y from the fresh factors; a dual
+// infeasible nonbasic variable is flipped to its other bound when boxed, otherwise its cost is
+// shifted so that z_j = 0. Returns the number of flipped variables (x must then be recomputed).
+template <typename i_t, typename f_t>
+i_t refresh_duals_after_refactor(const lp_problem_t<i_t, f_t>& lp,
+                                 const simplex_solver_settings_t<i_t, f_t>& settings,
+                                 basis_update_mpf_t<i_t, f_t>& ft,
+                                 const std::vector<i_t>& basic_list,
+                                 const std::vector<i_t>& nonbasic_list,
+                                 std::vector<variable_status_t>& vstatus,
+                                 std::vector<f_t>& objective,
+                                 std::vector<f_t>& cB,
+                                 std::vector<f_t>& y,
+                                 std::vector<f_t>& z,
+                                 f_t& work_estimate);
+
+}  // namespace phase2
+
 }  // namespace cuopt::mathematical_optimization::simplex

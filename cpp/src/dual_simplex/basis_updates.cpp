@@ -9,12 +9,27 @@
 #include <dual_simplex/basis_updates.hpp>
 #include <dual_simplex/initial_basis.hpp>
 #include <dual_simplex/triangle_solve.hpp>
+#include <math_optimization/tic_toc.hpp>
 #include <raft/core/nvtx.hpp>
+#include <utilities/user_interrupt.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace cuopt::mathematical_optimization::simplex {
+
+namespace {
+
+struct lu_scope_timer_t {
+  explicit lu_scope_timer_t(double& acc) : start(tic()), total(acc) {}
+  ~lu_scope_timer_t() { total += toc(start); }
+  double start;
+  double& total;
+};
+
+}  // namespace
 
 template <typename i_t, typename f_t>
 i_t basis_update_t<i_t, f_t>::b_solve(const std::vector<f_t>& rhs, std::vector<f_t>& solution) const
@@ -1127,6 +1142,7 @@ i_t basis_update_t<i_t, f_t>::lower_triangular_multiply(const csc_matrix_t<i_t, 
 template <typename i_t, typename f_t>
 i_t basis_update_mpf_t<i_t, f_t>::append_cuts(const csr_matrix_t<i_t, f_t>& cuts_basic)
 {
+  require_native("append_cuts");
   const i_t m = L0_.m;
 
   // Solve for U^T W^T = C_B^T
@@ -1565,6 +1581,16 @@ i_t basis_update_mpf_t<i_t, f_t>::b_transpose_solve(const std::vector<f_t>& rhs,
                                                     std::vector<f_t>& solution,
                                                     std::vector<f_t>& UTsol) const
 {
+  const lu_scope_timer_t timer(metrics_.btran_time);
+  metrics_.btrans++;
+  if (gtlu_.active()) {
+    // B'*y = c with gtlu (UTsol is cuOpt-LU specific: left empty)
+    solution = rhs;
+    gtlu_->btran_dense(solution);
+    work_estimate_ += 2 * rhs.size() + gtlu_->last_solve_work();
+    UTsol.clear();
+    return 0;
+  }
   const i_t m = L0_.m;
   // P*B = L*U
   // B'*P' = U'*L'
@@ -1597,6 +1623,14 @@ template <typename i_t, typename f_t>
 i_t basis_update_mpf_t<i_t, f_t>::b_transpose_solve(const sparse_vector_t<i_t, f_t>& rhs,
                                                     sparse_vector_t<i_t, f_t>& solution) const
 {
+  if (gtlu_.active()) {
+    const lu_scope_timer_t timer(metrics_.btran_time);
+    metrics_.btrans++;
+    solution.n = rhs.n;
+    gtlu_->btran_sparse(rhs.i, rhs.x, solution.i, solution.x, false);
+    work_estimate_ += 2 * (rhs.i.size() + solution.i.size()) + gtlu_->last_solve_work();
+    return 0;
+  }
   sparse_vector_t<i_t, f_t> UTsol(1, 0);
   return b_transpose_solve(rhs, solution, UTsol);
 }
@@ -1606,6 +1640,18 @@ i_t basis_update_mpf_t<i_t, f_t>::b_transpose_solve(const sparse_vector_t<i_t, f
                                                     sparse_vector_t<i_t, f_t>& solution,
                                                     sparse_vector_t<i_t, f_t>& UTsol) const
 {
+  const lu_scope_timer_t timer(metrics_.btran_time);
+  metrics_.btrans++;
+  if (gtlu_.active()) {
+    // The UTsol form is the BTRAN of the leaving row e_p ahead of the
+    // update of slot p.
+    solution.n = rhs.n;
+    gtlu_->btran_sparse(rhs.i, rhs.x, solution.i, solution.x, rhs.i.size() == 1);
+    work_estimate_ += 2 * (rhs.i.size() + solution.i.size()) + gtlu_->last_solve_work();
+    UTsol.n = rhs.n;
+    UTsol.clear();
+    return 0;
+  }
   // Solve for r such that U'*r = c
 
   bool use_hypersparse = false;
@@ -1682,6 +1728,7 @@ i_t basis_update_mpf_t<i_t, f_t>::b_transpose_solve(const sparse_vector_t<i_t, f
 template <typename i_t, typename f_t>
 i_t basis_update_mpf_t<i_t, f_t>::u_transpose_solve(std::vector<f_t>& rhs) const
 {
+  require_native("u_transpose_solve");
   total_dense_U_transpose_++;
   simplex::upper_triangular_transpose_solve(U0_, rhs, work_estimate_);
   return 0;
@@ -1690,6 +1737,7 @@ i_t basis_update_mpf_t<i_t, f_t>::u_transpose_solve(std::vector<f_t>& rhs) const
 template <typename i_t, typename f_t>
 i_t basis_update_mpf_t<i_t, f_t>::u_transpose_solve(sparse_vector_t<i_t, f_t>& rhs) const
 {
+  require_native("u_transpose_solve");
   total_sparse_U_transpose_++;
   // U0'*x = y
   // Solve U0'*x0 = y
@@ -1702,6 +1750,7 @@ i_t basis_update_mpf_t<i_t, f_t>::u_transpose_solve(sparse_vector_t<i_t, f_t>& r
 template <typename i_t, typename f_t>
 i_t basis_update_mpf_t<i_t, f_t>::l_transpose_solve(std::vector<f_t>& rhs) const
 {
+  require_native("l_transpose_solve");
   total_dense_L_transpose_++;
   // L = L0 * T0 * T1 * ... * T_{num_updates_ - 1}
   // L' = T_{num_updates_ - 1}^T * T_{num_updates_ - 2}^T * ... * T0^T * L0^T
@@ -1735,6 +1784,7 @@ i_t basis_update_mpf_t<i_t, f_t>::l_transpose_solve(std::vector<f_t>& rhs) const
 template <typename i_t, typename f_t>
 i_t basis_update_mpf_t<i_t, f_t>::l_transpose_solve(sparse_vector_t<i_t, f_t>& rhs) const
 {
+  require_native("l_transpose_solve");
   total_sparse_L_transpose_++;
   const i_t m = L0_.m;
   // L'*x = b
@@ -1839,6 +1889,16 @@ i_t basis_update_mpf_t<i_t, f_t>::b_solve(const std::vector<f_t>& rhs,
                                           std::vector<f_t>& Lsol,
                                           bool need_Lsol) const
 {
+  const lu_scope_timer_t timer(metrics_.ftran_time);
+  metrics_.ftrans++;
+  if (gtlu_.active()) {
+    // dense solves never keep the spike: a dense update() refactors
+    solution = rhs;
+    gtlu_->ftran_dense(solution);
+    work_estimate_ += 2 * rhs.size() + gtlu_->last_solve_work();
+    if (need_Lsol) { Lsol.clear(); }
+    return 0;
+  }
   const i_t m = L0_.m;
   // P*B = L*U
   // B*x = b
@@ -1895,6 +1955,20 @@ i_t basis_update_mpf_t<i_t, f_t>::b_solve(const sparse_vector_t<i_t, f_t>& rhs,
                                           sparse_vector_t<i_t, f_t>& Lsol,
                                           bool need_Lsol) const
 {
+  const lu_scope_timer_t timer(metrics_.ftran_time);
+  metrics_.ftrans++;
+  if (gtlu_.active()) {
+    // need_Lsol: the entering column of the next update(); gtlu keeps its
+    // spike and its pivot (Lsol is cuOpt-LU specific: left empty)
+    solution.n = rhs.n;
+    gtlu_->ftran_sparse(rhs.i, rhs.x, solution.i, solution.x, need_Lsol);
+    work_estimate_ += 2 * (rhs.i.size() + solution.i.size()) + gtlu_->last_solve_work();
+    if (need_Lsol) {
+      Lsol.n = rhs.n;
+      Lsol.clear();
+    }
+    return 0;
+  }
   const i_t m = L0_.m;
   solution    = rhs;
   work_estimate_ += 2 * rhs.i.size();
@@ -1988,6 +2062,7 @@ i_t basis_update_mpf_t<i_t, f_t>::b_solve(const sparse_vector_t<i_t, f_t>& rhs,
 template <typename i_t, typename f_t>
 i_t basis_update_mpf_t<i_t, f_t>::u_solve(std::vector<f_t>& rhs) const
 {
+  require_native("u_solve");
   total_dense_U_++;
   const i_t m = L0_.m;
   // U*x = y
@@ -1998,6 +2073,7 @@ i_t basis_update_mpf_t<i_t, f_t>::u_solve(std::vector<f_t>& rhs) const
 template <typename i_t, typename f_t>
 i_t basis_update_mpf_t<i_t, f_t>::u_solve(sparse_vector_t<i_t, f_t>& rhs) const
 {
+  require_native("u_solve");
   total_sparse_U_++;
   const i_t m = L0_.m;
   // U*x = y
@@ -2015,6 +2091,7 @@ i_t basis_update_mpf_t<i_t, f_t>::u_solve(sparse_vector_t<i_t, f_t>& rhs) const
 template <typename i_t, typename f_t>
 void basis_update_mpf_t<i_t, f_t>::u_multiply(const std::vector<f_t>& x, std::vector<f_t>& y) const
 {
+  require_native("u_multiply");
   const i_t m = L0_.m;
   y.assign(m, 0.0);
   matrix_vector_multiply(U0_, f_t(1.0), x, f_t(0.0), y);
@@ -2026,6 +2103,7 @@ template <typename i_t, typename f_t>
 void basis_update_mpf_t<i_t, f_t>::u_multiply(const sparse_vector_t<i_t, f_t>& x,
                                               sparse_vector_t<i_t, f_t>& y) const
 {
+  require_native("u_multiply");
   const i_t m    = L0_.m;
   i_t nz         = 0;
   const i_t x_nz = x.i.size();
@@ -2064,10 +2142,31 @@ void basis_update_mpf_t<i_t, f_t>::u_multiply(const sparse_vector_t<i_t, f_t>& x
   work_estimate_ += x_nz + 5 * nz + 3 * y.i.size();
 }
 
+template <typename i_t, typename f_t>
+i_t basis_update_mpf_t<i_t, f_t>::l_solve_for_update(const sparse_vector_t<i_t, f_t>& rhs,
+                                                     sparse_vector_t<i_t, f_t>& utilde) const
+{
+  const lu_scope_timer_t timer(metrics_.ftran_time);
+  metrics_.ftrans++;
+  if (gtlu_.active()) {
+    std::vector<i_t> x_index;
+    std::vector<f_t> x_value;
+    gtlu_->ftran_sparse(rhs.i, rhs.x, x_index, x_value, true);
+    work_estimate_ += 2 * (rhs.i.size() + x_index.size()) + gtlu_->last_solve_work();
+    utilde.n = rhs.n;
+    utilde.clear();
+    return 0;
+  }
+  rhs.inverse_permute_vector(inverse_row_permutation_, utilde);
+  work_estimate_ += 2 * rhs.i.size();
+  return l_solve(utilde);
+}
+
 // Solve for x such that L*x = y
 template <typename i_t, typename f_t>
 i_t basis_update_mpf_t<i_t, f_t>::l_solve(std::vector<f_t>& rhs) const
 {
+  require_native("l_solve");
   total_dense_L_++;
   const i_t m = L0_.m;
   // L*x = y
@@ -2123,6 +2222,7 @@ i_t basis_update_mpf_t<i_t, f_t>::l_solve(std::vector<f_t>& rhs) const
 template <typename i_t, typename f_t>
 i_t basis_update_mpf_t<i_t, f_t>::l_solve(sparse_vector_t<i_t, f_t>& rhs) const
 {
+  require_native("l_solve");
   total_sparse_L_++;
   const i_t m = L0_.m;
   // L*x = y
@@ -2167,6 +2267,11 @@ i_t basis_update_mpf_t<i_t, f_t>::update(const std::vector<f_t>& utilde,
                                          const std::vector<f_t>& etilde,
                                          i_t leaving_index)
 {
+  const lu_scope_timer_t timer(metrics_.update_time);
+  if (gtlu_.active()) {
+    // no kept spike for a dense update: ask for a refactor
+    return 1;
+  }
   const i_t m = L0_.m;
 #ifdef PRINT_NUM_UPDATES
   printf("Update: num_updates_ %d\n", num_updates_);
@@ -2230,6 +2335,7 @@ i_t basis_update_mpf_t<i_t, f_t>::update(const std::vector<f_t>& utilde,
          S_.col_start[S_start + 2] - S_.col_start[S_start + 1]);
 #endif
   num_updates_++;
+  metrics_.updates++;
 
   return 0;
 }
@@ -2241,6 +2347,23 @@ i_t basis_update_mpf_t<i_t, f_t>::update(const sparse_vector_t<i_t, f_t>& utilde
                                          sparse_vector_t<i_t, f_t>& etilde,
                                          i_t leaving_index)
 {
+  const lu_scope_timer_t timer(metrics_.update_time);
+  if (gtlu_.active()) {
+    const auto status = gtlu_->update(leaving_index);
+    if (status == gtlu_basis_factor_t::update_ok) {
+      num_updates_++;
+      metrics_.updates++;
+      return 0;
+    }
+    // refactor_needed: applied, refactor asked; unstable / invalid: not
+    // applied, factors unchanged. In all cases the caller refactors B
+    // with the new basic list.
+    if (status == gtlu_basis_factor_t::update_refactor_needed) {
+      num_updates_++;
+      metrics_.updates++;
+    }
+    return 1;
+  }
   const i_t m = L0_.m;
 #ifdef PRINT_NUM_UPDATES
   printf("Update: num_updates_ %d\n", num_updates_);
@@ -2304,6 +2427,7 @@ i_t basis_update_mpf_t<i_t, f_t>::update(const sparse_vector_t<i_t, f_t>& utilde
 #endif
 
   num_updates_++;
+  metrics_.updates++;
 
   return 0;
 }
@@ -2359,6 +2483,7 @@ void basis_update_mpf_t<i_t, f_t>::l_transpose_multiply(std::vector<f_t>& inout)
 template <typename i_t, typename f_t>
 void basis_update_mpf_t<i_t, f_t>::multiply_lu(csc_matrix_t<i_t, f_t>& out) const
 {
+  require_native("multiply_lu");
   // P*B = L*U
   // B = P'*L*U
   const i_t m = L0_.m;
@@ -2402,19 +2527,39 @@ int basis_update_mpf_t<i_t, f_t>::refactor_basis(
   std::vector<i_t>& basic_list,
   std::vector<i_t>& nonbasic_list,
   std::vector<variable_status_t>& vstatus,
-  i_t& deficient_repaired)
+  i_t& deficient_repaired,
+  std::vector<i_t>* superbasic_list)
 {
+  const lu_scope_timer_t timer(metrics_.factor_time);
   deficient_repaired = 0;
   raft::common::nvtx::range scope("LU::refactor_basis");
+  if (settings.simplex_factor_backend == 1) {
+    std::vector<i_t> empty_superbasic_list;
+    const int status =
+      refactor_basis_gtlu(A,
+                          settings,
+                          lower,
+                          upper,
+                          basic_list,
+                          nonbasic_list,
+                          vstatus,
+                          deficient_repaired,
+                          superbasic_list != nullptr ? *superbasic_list : empty_superbasic_list);
+    if (status != gtlu_fallback) { return status; }
+    settings.log.debug("gtlu factor failed: cuOpt's own LU factors this basis\n");
+  }
+  gtlu_.set_active(false);
   std::vector<i_t> deficient;
   std::vector<i_t> slacks_needed;
-  std::vector<i_t> superbasic_list;  // Empty superbasic list
+  std::vector<i_t> empty_superbasic_list;
+  std::vector<i_t>& sb_list = superbasic_list != nullptr ? *superbasic_list : empty_superbasic_list;
 
   if (L0_.m != A.m) {
     resize(A.m);
     work_estimate_ += A.m;
   }
   std::vector<i_t> q;
+  metrics_.factors++;
   i_t status = factorize_basis(A,
                                settings,
                                basic_list,
@@ -2440,7 +2585,7 @@ int basis_update_mpf_t<i_t, f_t>::refactor_basis(
                  slacks_needed,
                  basic_list,
                  nonbasic_list,
-                 superbasic_list,
+                 sb_list,
                  vstatus,
                  work_estimate_);
 
@@ -2461,6 +2606,7 @@ int basis_update_mpf_t<i_t, f_t>::refactor_basis(
     }
 #endif
 
+    metrics_.factors++;
     status = factorize_basis(A,
                              settings,
                              basic_list,
@@ -2493,19 +2639,92 @@ int basis_update_mpf_t<i_t, f_t>::refactor_basis(
   // Check halt before the transpose operations: these can take hundreds of ms
   // on large problems (L0 and U0 each have O(fill-in) nonzeros) and have no
   // internal halt checks.  Catching the flag here avoids the dead zone.
-  if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-    return CONCURRENT_HALT_RETURN;
-  }
+  if (cuopt::halt_requested(settings)) { return CONCURRENT_HALT_RETURN; }
   // Inline reset() so we can check halt between the two transposes.
   clear();
   L0_.transpose(L0_transpose_);
-  if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-    return CONCURRENT_HALT_RETURN;
-  }
+  if (cuopt::halt_requested(settings)) { return CONCURRENT_HALT_RETURN; }
   U0_.transpose(U0_transpose_);
   work_estimate_ += 6 * L0_.col_start[L0_.n] + 6 * U0_.col_start[U0_.n];
   reset_stats();
   return 0;
+}
+
+template <typename i_t, typename f_t>
+int basis_update_mpf_t<i_t, f_t>::refactor_basis_gtlu(
+  const csc_matrix_t<i_t, f_t>& A,
+  const simplex_solver_settings_t<i_t, f_t>& settings,
+  const std::vector<f_t>& lower,
+  const std::vector<f_t>& upper,
+  std::vector<i_t>& basic_list,
+  std::vector<i_t>& nonbasic_list,
+  std::vector<variable_status_t>& vstatus,
+  i_t& deficient_repaired,
+  std::vector<i_t>& superbasic_list)
+{
+  if constexpr (!std::is_same_v<i_t, int> || !std::is_same_v<f_t, double>) {
+    return gtlu_fallback;
+  } else {
+    raft::common::nvtx::range scope("LU::refactor_basis_gtlu");
+    if (cuopt::halt_requested(settings)) { return CONCURRENT_HALT_RETURN; }
+    if (L0_.m != A.m) {
+      resize(A.m);
+      work_estimate_ += A.m;
+    }
+    gtlu_basis_factor_t& g = gtlu_.get();
+    // cuOpt's refactor clock decides when to refactor; gtlu's update
+    // limit is only a safety net above it
+    g.setup(settings.threshold_partial_pivoting_tol,
+            1e-11,
+            10 * std::max(refactor_frequency_, 1) + 10,
+            settings.gtlu_roundoff_drop);
+    std::vector<i_t> deficient;
+    std::vector<i_t> slacks_needed;
+    metrics_.factors++;
+    int status = g.factor(
+      A.m, A.n, A.col_start.data(), A.i.data(), A.x.data(), basic_list, deficient, slacks_needed);
+    work_estimate_ += g.factor_work();
+    if (status < 0) {
+      gtlu_.set_active(false);
+      return gtlu_fallback;
+    }
+    if (status > 0) {
+      // same repair as with cuOpt's own LU: deficient = basis positions,
+      // slacks_needed = rows (gtlu keeps the slot order, so the positions
+      // are those of basic_list)
+      settings.log.debug("gtlu: initial factorization singular (%d)\n", status);
+      deficient_repaired = static_cast<i_t>(deficient.size());
+      basis_repair(A,
+                   settings,
+                   lower,
+                   upper,
+                   deficient,
+                   slacks_needed,
+                   basic_list,
+                   nonbasic_list,
+                   superbasic_list,
+                   vstatus,
+                   work_estimate_);
+      if (cuopt::halt_requested(settings)) { return CONCURRENT_HALT_RETURN; }
+      metrics_.factors++;
+      status = g.factor(
+        A.m, A.n, A.col_start.data(), A.i.data(), A.x.data(), basic_list, deficient, slacks_needed);
+      work_estimate_ += g.factor_work();
+      if (status < 0) {
+        gtlu_.set_active(false);
+        return gtlu_fallback;
+      }
+      if (status > 0) {
+        gtlu_.set_active(false);
+        return static_cast<int>(deficient.size());
+      }
+      settings.log.debug("gtlu: basis repaired\n");
+    }
+    gtlu_.set_active(true);
+    clear();
+    reset_stats();
+    return 0;
+  }
 }
 
 #ifdef DUAL_SIMPLEX_INSTANTIATE_DOUBLE

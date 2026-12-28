@@ -348,6 +348,22 @@ std::unique_ptr<fj_cpu_climber_t<i_t, f_t>> init_fj_cpu_from_host_lp(
   problem_data->nnz           = nnz;
   problem_data->objective_scaling_factor = problem.obj_scale;
   problem_data->objective_offset         = problem.obj_constant;
+  if (settings.submip_settings.cpufj_lp_relaxation) {
+    // The LP starts and the LP polish need the relaxation. In standard form every row is an
+    // equality.
+    auto host_lp       = std::make_shared<simplex::user_problem_t<i_t, f_t>>(problem.handle_ptr);
+    host_lp->num_rows  = problem.num_rows;
+    host_lp->num_cols  = problem.num_cols;
+    host_lp->objective = problem.objective;
+    host_lp->A         = problem.A;
+    host_lp->rhs       = problem.rhs;
+    host_lp->lower     = problem.lower;
+    host_lp->upper     = problem.upper;
+    host_lp->num_range_rows = 0;
+    host_lp->row_sense.assign(problem.num_rows, 'E');
+    host_lp->var_types    = variable_types;
+    problem_data->host_lp = std::move(host_lp);
+  }
 
   problem_data->reverse_coefficients = std::move(reverse_coefficients);
   problem_data->reverse_constraints  = std::move(reverse_constraints);
@@ -501,6 +517,40 @@ std::unique_ptr<fj_cpu_climber_t<i_t, f_t>> init_fj_cpu_from_host_model(
   problem_data->objective_scaling_factor =
     maximize ? -objective_scaling_factor : objective_scaling_factor;
   problem_data->objective_offset = maximize ? -objective_offset : objective_offset;
+
+  if (settings.cpu_lp_relaxation) {
+    // The lanes with an LP start skip their other starts, and the LP polish needs the relaxation
+    // too
+    auto host_lp       = std::make_shared<simplex::user_problem_t<i_t, f_t>>(nullptr);
+    host_lp->num_rows  = n_constraints;
+    host_lp->num_cols  = n_variables;
+    host_lp->objective = objective_coefficients;
+    host_lp->A         = csc;
+    host_lp->lower     = variable_lower_bounds;
+    host_lp->upper     = variable_upper_bounds;
+    host_lp->rhs.resize(n_constraints);
+    host_lp->row_sense.resize(n_constraints);
+    for (i_t row = 0; row < n_constraints; ++row) {
+      const f_t lower         = constraint_lower_bounds[row];
+      const f_t upper         = constraint_upper_bounds[row];
+      const bool only_upper   = lower == -std::numeric_limits<f_t>::infinity();
+      const bool only_lower   = !only_upper && upper == std::numeric_limits<f_t>::infinity();
+      host_lp->row_sense[row] = only_upper ? 'L' : (only_lower ? 'G' : 'E');
+      host_lp->rhs[row]       = only_upper ? upper : lower;
+      if (!only_upper && !only_lower && lower != upper) {
+        host_lp->range_rows.push_back(row);
+        host_lp->range_value.push_back(upper - lower);
+      }
+    }
+    host_lp->num_range_rows = (i_t)host_lp->range_rows.size();
+    host_lp->var_types.resize(n_variables);
+    std::transform(
+      variable_types.begin(), variable_types.end(), host_lp->var_types.begin(), [](var_t type) {
+        return type == var_t::INTEGER ? simplex::variable_type_t::INTEGER
+                                      : simplex::variable_type_t::CONTINUOUS;
+      });
+    problem_data->host_lp = std::move(host_lp);
+  }
 
   problem_data->reverse_coefficients = std::move(csc.x);
   problem_data->reverse_constraints  = std::move(csc.i);

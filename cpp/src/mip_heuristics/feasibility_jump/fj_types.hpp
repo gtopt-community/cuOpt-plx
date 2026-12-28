@@ -65,6 +65,7 @@ struct fj_settings_t {
   bool feasibility_run        = true;
   fj_load_balancing_mode_t load_balancing_mode{fj_load_balancing_mode_t::AUTO};
   double baseline_objective_for_longer_run{std::numeric_limits<double>::lowest()};
+  bool cpu_lp_relaxation{false};  // CPU lanes built from a host model keep its LP relaxation
 };
 
 struct fj_move_t {

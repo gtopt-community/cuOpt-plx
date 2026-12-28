@@ -5,6 +5,8 @@
  */
 /* clang-format on */
 
+#include <dual_simplex/gtlu_basis_factor.hpp>
+#include <dual_simplex/highs_crossover_backend.hpp>
 #include <dual_simplex/solve.hpp>
 
 #include <barrier/barrier.hpp>
@@ -90,10 +92,13 @@ void unscale_uncrush_barrier_to_user(const user_problem_t<i_t, f_t>& user_proble
     user_problem, converted, lp_solution.y, lp_solution.z, solution.y, solution.z);
   solution.objective =
     barrier_solution.user_objective / user_problem.obj_scale - user_problem.obj_constant;
-  solution.user_objective     = barrier_solution.user_objective;
-  solution.l2_primal_residual = barrier_solution.l2_primal_residual;
-  solution.l2_dual_residual   = barrier_solution.l2_dual_residual;
-  solution.iterations         = barrier_solution.iterations;
+  solution.user_objective         = barrier_solution.user_objective;
+  solution.user_dual_objective    = barrier_solution.user_dual_objective;
+  solution.l2_primal_residual     = barrier_solution.l2_primal_residual;
+  solution.l2_dual_residual       = barrier_solution.l2_dual_residual;
+  solution.stopping_criterion     = barrier_solution.stopping_criterion;
+  solution.relative_objective_gap = barrier_solution.relative_objective_gap;
+  solution.iterations             = barrier_solution.iterations;
 }
 
 // Presolve and scaling offset the data by a constant the maps alone cannot recover, so record
@@ -150,6 +155,20 @@ void compute_dual_residual(const lp_problem_t<i_t, f_t>& lp,
   }
   if (lp.Q.n > 0) { matrix_vector_multiply(lp.Q, -1.0, x, 1.0, residual); }
   matrix_transpose_vector_multiply(lp.A, 1.0, y, 1.0, residual);
+}
+
+// L2 norms of the primal residual b - A x and of the dual residual above.
+template <typename i_t, typename f_t>
+void compute_l2_residuals(const lp_problem_t<i_t, f_t>& lp,
+                          const lp_solution_t<i_t, f_t>& solution,
+                          f_t& l2_primal_residual,
+                          f_t& l2_dual_residual)
+{
+  std::vector<f_t> residual = lp.rhs;
+  matrix_vector_multiply(lp.A, 1.0, solution.x, -1.0, residual);
+  l2_primal_residual = vector_norm2<i_t, f_t>(residual);
+  compute_dual_residual(lp, solution.x, solution.y, solution.z, residual);
+  l2_dual_residual = vector_norm2<i_t, f_t>(residual);
 }
 
 lp_status_t map_primal_status_to_lp_status(primal_status_t status)
@@ -380,6 +399,7 @@ lp_status_t solve_linear_program_with_advanced_basis(
                                 work_estimate,
                                 work_unit_context);
   }
+  original_solution.iterations = iter;  // also for the returns that follow
   if (phase1_status == dual_status_t::NUMERICAL || phase1_status == dual_status_t::CUTOFF) {
     settings.log.printf("Failed in Phase 1\n");
     return lp_status_t::NUMERICAL_ISSUES;
@@ -456,12 +476,6 @@ lp_status_t solve_linear_program_with_advanced_basis(
                                                edge_norms,
                                                work_estimate,
                                                work_unit_context);
-    }
-
-    if (settings.inside_submip != 1 && settings.inside_mip == 1 &&
-        settings.concurrent_halt != nullptr) {
-      settings.log.debug("Setting concurrent halt to 1 inside_mip\n");
-      *settings.concurrent_halt = 1;
     }
 
     if (status == dual_status_t::OPTIMAL) {
@@ -589,6 +603,13 @@ lp_status_t solve_linear_program_with_barrier(
   if (!barrier::validate_barrier_cone_layout(original_lp, barrier_settings)) {
     return lp_status_t::NUMERICAL_ISSUES;
   }
+  if (cache != nullptr && dualize_info.solving_dual) {
+    // update_linear_objective and update_rhs map onto the primal LP; on the dual they would
+    // change the wrong vectors. Keep no cache, so later solves run in full.
+    settings.log.printf("Barrier: solving the dual, sequence solve will not reuse this solve\n");
+    cache->clear();
+    cache = nullptr;
+  }
 
   lp_solution_t<i_t, f_t> lp_solution(original_lp.num_rows, original_lp.num_cols);
 
@@ -668,9 +689,11 @@ lp_status_t solve_linear_program_with_barrier(
     barrier_solution.user_objective = compute_user_objective(*solver_lp, static_cast<f_t>(0.0));
     // There is no iterate to measure, and presolve determined every variable exactly, so the
     // residuals are zero rather than the NaN lp_solution_t starts them at.
-    barrier_solution.l2_primal_residual = 0.0;
-    barrier_solution.l2_dual_residual   = 0.0;
-    barrier_status                      = lp_status_t::OPTIMAL;
+    barrier_solution.l2_primal_residual     = 0.0;
+    barrier_solution.l2_dual_residual       = 0.0;
+    barrier_solution.stopping_criterion     = CUOPT_LP_STOPPING_CRITERION_REQUESTED;
+    barrier_solution.relative_objective_gap = 0.0;
+    barrier_status                          = lp_status_t::OPTIMAL;
   } else {
     barrier::barrier_solver_t<i_t, f_t> barrier_solver(
       *solver_lp, presolve_info, barrier_settings, std::move(device_A), std::move(device_Q));
@@ -719,7 +742,10 @@ lp_status_t solve_linear_program_with_barrier(
     }
   }
 
-  if (barrier_status == lp_status_t::OPTIMAL) {
+  const bool usable_point =
+    barrier_status == lp_status_t::OPTIMAL ||
+    (barrier_status == lp_status_t::INTERRUPTED && barrier_solution.has_interrupted_iterate);
+  if (usable_point) {
 #ifdef COMPUTE_SCALED_RESIDUALS
     std::vector<f_t> scaled_residual = barrier_lp.rhs;
     matrix_vector_multiply(barrier_lp.A, 1.0, barrier_solution.x, -1.0, scaled_residual);
@@ -913,15 +939,35 @@ lp_status_t solve_linear_program_with_barrier(
     uncrush_primal_solution(user_problem, original_lp, lp_solution.x, solution.x);
     uncrush_dual_solution(
       user_problem, original_lp, lp_solution.y, lp_solution.z, solution.y, solution.z);
+    solution.user_objective      = barrier_solution.user_objective;
+    solution.user_dual_objective = barrier_solution.user_dual_objective;
+    // The primal and the dual value change places when the barrier solved the dual
+    if (dualize_info.solving_dual && std::isfinite(solution.user_dual_objective)) {
+      std::swap(solution.user_objective, solution.user_dual_objective);
+    }
     solution.objective =
-      barrier_solution.user_objective / user_problem.obj_scale - user_problem.obj_constant;
-    solution.user_objective     = barrier_solution.user_objective;
-    solution.l2_primal_residual = barrier_solution.l2_primal_residual;
-    solution.l2_dual_residual   = barrier_solution.l2_dual_residual;
-    solution.iterations         = barrier_solution.iterations;
+      solution.user_objective / user_problem.obj_scale - user_problem.obj_constant;
+    solution.l2_primal_residual     = barrier_solution.l2_primal_residual;
+    solution.l2_dual_residual       = barrier_solution.l2_dual_residual;
+    solution.stopping_criterion     = barrier_solution.stopping_criterion;
+    solution.relative_objective_gap = barrier_solution.relative_objective_gap;
+    solution.iterations             = barrier_solution.iterations;
+  } else {
+    // A failed or stopped barrier still reports the iterations it ran
+    solution.iterations = barrier_solution.iterations;
   }
 
   if (barrier_status == lp_status_t::CONCURRENT_LIMIT) { return lp_status_t::CONCURRENT_LIMIT; }
+  if (barrier_status == lp_status_t::INTERRUPTED) {
+    solution.has_interrupted_iterate = usable_point;
+    return lp_status_t::INTERRUPTED;
+  }
+
+  // The barrier solved the dual of the user problem: an infeasible dual only proves
+  // that the user problem has no optimal solution.
+  if (barrier_status == lp_status_t::INFEASIBLE && dualize_info.solving_dual) {
+    barrier_status = lp_status_t::UNBOUNDED_OR_INFEASIBLE;
+  }
 
   // If we aren't doing crossover, we're done
   if (!settings.crossover || barrier_lp.Q.n > 0) { return barrier_status; }
@@ -992,8 +1038,38 @@ lp_status_t solve_linear_program_with_barrier(
     std::vector<variable_status_t> vstatus(original_lp.num_cols);
     crossover_status_t crossover_status = crossover(
       original_lp, barrier_settings, lp_solution, start_time, crossover_solution, vstatus);
-    settings.log.printf("Crossover status: %d\n", crossover_status);
-    if (crossover_status == crossover_status_t::OPTIMAL) { barrier_status = lp_status_t::OPTIMAL; }
+    settings.log.printf("Crossover status: %d\n", static_cast<int>(crossover_status));
+    if (crossover_status == crossover_status_t::OPTIMAL) {
+      barrier_status = lp_status_t::OPTIMAL;
+      // Return the crossover vertex, not the barrier point crossover started from. original_lp is
+      // the primal problem here (also when barrier solved the dual) with the artificial columns
+      // appended after the user columns, so it uncrushes like the barrier solution above.
+      uncrush_primal_solution(user_problem, original_lp, crossover_solution.x, solution.x);
+      uncrush_dual_solution(user_problem,
+                            original_lp,
+                            crossover_solution.y,
+                            crossover_solution.z,
+                            solution.y,
+                            solution.z);
+      solution.objective           = compute_objective(original_lp, crossover_solution.x);
+      solution.user_objective      = compute_user_objective(original_lp, solution.objective);
+      solution.user_dual_objective = std::numeric_limits<f_t>::quiet_NaN();
+      // Residuals of the returned vertex; crossover does not set them and the barrier residuals
+      // copied above belong to the interior point.
+      compute_l2_residuals(
+        original_lp, crossover_solution, solution.l2_primal_residual, solution.l2_dual_residual);
+      solution.stopping_criterion     = CUOPT_LP_STOPPING_CRITERION_VERTEX;
+      solution.relative_objective_gap = std::numeric_limits<f_t>::quiet_NaN();
+    } else {
+      // Crossover was asked for and did not reach an optimal vertex: say so. The barrier point
+      // (optimal to the barrier tolerances) stays in `solution`, but returning OPTIMAL here made
+      // a crossover failure silent ("Crossover status: 4" with an Optimal solve).
+      barrier_status = lp_status_after_crossover(crossover_status);
+      settings.log.printf(
+        "Crossover did not reach an optimal vertex (crossover status %d): returning %s\n",
+        static_cast<int>(crossover_status),
+        lp_status_to_string(barrier_status).c_str());
+    }
   }
   return barrier_status;
 }
@@ -1072,16 +1148,8 @@ lp_status_t solve_linear_program_with_primal(const user_problem_t<i_t, f_t>& use
     lp_solution.objective      = compute_objective(lp, lp_solution.x);
     lp_solution.user_objective = compute_user_objective(lp, lp_solution.objective);
 
-    std::vector<f_t> residual = lp.rhs;
-    matrix_vector_multiply(lp.A, 1.0, lp_solution.x, -1.0, residual);
-    lp_solution.l2_primal_residual = vector_norm2<i_t, f_t>(residual);
-
-    std::vector<f_t> dual_residual = lp_solution.z;
-    for (i_t j = 0; j < lp.num_cols; ++j) {
-      dual_residual[j] -= lp.objective[j];
-    }
-    matrix_transpose_vector_multiply(lp.A, 1.0, lp_solution.y, 1.0, dual_residual);
-    lp_solution.l2_dual_residual = vector_norm2<i_t, f_t>(dual_residual);
+    compute_l2_residuals(
+      lp, lp_solution, lp_solution.l2_primal_residual, lp_solution.l2_dual_residual);
 
     std::vector<f_t> unscaled_x(lp.num_cols);
     std::vector<f_t> unscaled_y(lp.num_rows);
@@ -1122,10 +1190,24 @@ lp_status_t solve_linear_program_with_primal(const user_problem_t<i_t, f_t>& use
 
 template <typename i_t, typename f_t>
 lp_status_t solve_linear_program(const user_problem_t<i_t, f_t>& user_problem,
-                                 const simplex_solver_settings_t<i_t, f_t>& settings,
+                                 const simplex_solver_settings_t<i_t, f_t>& settings_in,
                                  f_t start_time,
                                  lp_solution_t<i_t, f_t>& solution)
 {
+  // A plain LP solve: CUOPT_SIMPLEX_FACTOR_BACKEND applies here too (the
+  // LP solves of solve.cu resolve it the same way; branch and bound does not)
+  simplex_solver_settings_t<i_t, f_t> settings_with_backend = settings_in;
+  settings_with_backend.simplex_factor_backend =
+    resolve_simplex_factor_backend(settings_in.simplex_factor_backend);
+  settings_with_backend.gtlu_roundoff_drop =
+    resolve_gtlu_roundoff_drop(settings_in.gtlu_roundoff_drop);
+  settings_with_backend.gtlu_refactor_growth =
+    resolve_gtlu_refactor_growth(settings_with_backend.gtlu_refactor_growth);
+  settings_with_backend.crossover_backend =
+    resolve_crossover_backend(settings_in.crossover_backend);
+  settings_with_backend.crossover_highs_cleanup =
+    resolve_crossover_highs_cleanup(settings_in.crossover_highs_cleanup);
+  const simplex_solver_settings_t<i_t, f_t>& settings = settings_with_backend;
   lp_problem_t<i_t, f_t> original_lp(user_problem.handle_ptr, 1, 1, 1);
   std::vector<i_t> new_slacks;
   dualize_info_t<i_t, f_t> dualize_info;

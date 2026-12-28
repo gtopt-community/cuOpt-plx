@@ -45,6 +45,12 @@ static constexpr int iterations_per_graph = 1;
 static constexpr int iterations_per_graph = 50;
 #endif
 
+// Work ids that the load balancing can need. A column has one for every started group of 32
+// entries, and one also when it is empty, so the number of entries alone is not enough.
+template <typename i_t, typename f_t>
+static std::size_t max_work_ids(const problem_t<i_t, f_t>& problem)
+{ return problem.coefficients.size() + static_cast<std::size_t>(problem.n_variables); }
+
 template <typename i_t, typename f_t>
 fj_t<i_t, f_t>::fj_t(mip_solver_context_t<i_t, f_t>& context_,
                      fj_settings_t in_settings,
@@ -67,8 +73,8 @@ fj_t<i_t, f_t>::fj_t(mip_solver_context_t<i_t, f_t>& context_,
     constraint_lower_bounds_csr(pb_ptr->coefficients.size(), pb_ptr->handle_ptr->get_stream()),
     constraint_upper_bounds_csr(pb_ptr->coefficients.size(), pb_ptr->handle_ptr->get_stream()),
     cstr_coeff_reciprocal(pb_ptr->coefficients.size(), pb_ptr->handle_ptr->get_stream()),
-    work_id_to_bin_var_idx(pb_ptr->coefficients.size(), pb_ptr->handle_ptr->get_stream()),
-    work_id_to_nonbin_var_idx(pb_ptr->coefficients.size(), pb_ptr->handle_ptr->get_stream()),
+    work_id_to_bin_var_idx(max_work_ids(*pb_ptr), pb_ptr->handle_ptr->get_stream()),
+    work_id_to_nonbin_var_idx(max_work_ids(*pb_ptr), pb_ptr->handle_ptr->get_stream()),
     row_size_bin_prefix_sum(pb_ptr->binary_indices.size(), pb_ptr->handle_ptr->get_stream()),
     row_size_nonbin_prefix_sum(pb_ptr->nonbinary_indices.size(), pb_ptr->handle_ptr->get_stream()),
     work_ids_for_related_vars(pb_ptr->n_variables, pb_ptr->handle_ptr->get_stream())
@@ -1066,8 +1072,8 @@ void fj_t<i_t, f_t>::resize_vectors(const raft::handle_t* handle_ptr)
   constraint_lower_bounds_csr.resize(pb_ptr->coefficients.size(), handle_ptr->get_stream());
   constraint_upper_bounds_csr.resize(pb_ptr->coefficients.size(), handle_ptr->get_stream());
   cstr_coeff_reciprocal.resize(pb_ptr->coefficients.size(), handle_ptr->get_stream());
-  work_id_to_bin_var_idx.resize(pb_ptr->coefficients.size(), handle_ptr->get_stream());
-  work_id_to_nonbin_var_idx.resize(pb_ptr->coefficients.size(), handle_ptr->get_stream());
+  work_id_to_bin_var_idx.resize(max_work_ids(*pb_ptr), handle_ptr->get_stream());
+  work_id_to_nonbin_var_idx.resize(max_work_ids(*pb_ptr), handle_ptr->get_stream());
   row_size_bin_prefix_sum.resize(pb_ptr->binary_indices.size(), handle_ptr->get_stream());
   row_size_nonbin_prefix_sum.resize(pb_ptr->nonbinary_indices.size(), handle_ptr->get_stream());
   work_ids_for_related_vars.resize(pb_ptr->n_variables, handle_ptr->get_stream());

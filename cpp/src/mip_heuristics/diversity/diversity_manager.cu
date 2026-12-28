@@ -8,6 +8,7 @@
 #include "cuda_profiler_api.h"
 #include "diversity_manager.cuh"
 
+#include <mip_heuristics/crossover_settings.hpp>
 #include <mip_heuristics/feasibility_jump/early_cpufj.cuh>
 #include <mip_heuristics/lns/thread_budget.hpp>
 #include <mip_heuristics/mip_constants.hpp>
@@ -19,6 +20,7 @@
 #include <mip_heuristics/presolve/trivial_presolve.cuh>
 #include <mip_heuristics/problem/problem_helpers.cuh>
 
+#include <pdlp/pdlp_constants.hpp>
 #include <pdlp/solve.cuh>
 
 #include <utilities/copy_helpers.hpp>
@@ -284,6 +286,15 @@ void diversity_manager_t<i_t, f_t>::add_user_given_solutions(
                       sol.get_user_objective(),
                       sol.get_total_excess());
       population.run_solution_callbacks(sol);
+
+      // run_solution_callbacks does not populate the B&B incumbent with the early
+      // heuristic solution as it ties with the current upper bound (since we set it early
+      // to the early solution's objective)
+      if (is_feasible && problem_ptr->branch_and_bound_callback != nullptr) {
+        problem_ptr->branch_and_bound_callback(sol.get_host_assignment(),
+                                               heuristics_origin_t::HEURISTICS);
+      }
+
       initial_sol_vector.emplace_back(std::move(sol));
     } else {
       CUOPT_LOG_ERROR(
@@ -299,9 +310,13 @@ void diversity_manager_t<i_t, f_t>::add_user_given_solutions(
     add_original_space_solution(
       rmm::device_uvector<f_t>(*context.settings.initial_solutions[sol_idx], stream), sol_idx);
   }
-  if (context.initial_incumbent_from_papilo_model && !timer.check_time_limit()) {
-    add_original_space_solution(cuopt::device_copy(context.initial_incumbent_assignment, stream),
-                                context.settings.initial_solutions.size());
+  // Best last, so it goes first and a stop only drops the weaker ones.
+  const auto& papilo_incumbents = context.papilo_model_user_incumbents;
+  for (size_t k = papilo_incumbents.size(); k-- > 0;) {
+    if (timer.check_time_limit()) { return; }
+    if (k + 1 < papilo_incumbents.size() && context.preempt_heuristic_solver_.load()) { return; }
+    add_original_space_solution(cuopt::device_copy(papilo_incumbents[k], stream),
+                                context.settings.initial_solutions.size() + k);
   }
 }
 
@@ -319,8 +334,19 @@ bool diversity_manager_t<i_t, f_t>::run_presolve(f_t time_limit, timer_t global_
     stats.presolve_time = presolve_timer.elapsed_time();
     return true;
   }
-  ls.constraint_prop.bounds_update.settings.time_limit = bounds_time_limit;
-  auto term_crit = ls.constraint_prop.bounds_update.solve(*problem_ptr);
+  auto& bounds_settings      = ls.constraint_prop.bounds_update.settings;
+  bounds_settings.time_limit = bounds_time_limit;
+  const i_t former_rounds    = bounds_settings.iteration_limit;
+  const i_t max_rounds       = context.settings.heuristic_params.root_bounds_max_rounds;
+  if (max_rounds >= 0) { bounds_settings.iteration_limit = max_rounds; }
+  auto term_crit                  = ls.constraint_prop.bounds_update.solve(*problem_ptr);
+  bounds_settings.iteration_limit = former_rounds;
+  CUOPT_LOG_INFO("Bounds propagation: %d rounds in %.2fs%s",
+                 ls.constraint_prop.bounds_update.solve_iter,
+                 presolve_timer.elapsed_time(),
+                 term_crit == termination_criterion_t::ITERATION_LIMIT ? " (round limit)"
+                 : term_crit == termination_criterion_t::TIME_LIMIT    ? " (time limit)"
+                                                                       : "");
   if (ls.constraint_prop.bounds_update.infeas_constraints_count > 0) {
     stats.presolve_time = timer.elapsed_time();
     return false;
@@ -376,6 +402,7 @@ bool diversity_manager_t<i_t, f_t>::run_presolve(f_t time_limit, timer_t global_
     }
   }
 
+  if (problem_ptr->presolve_data.removed_violated_row) { return false; }
   if (!problem_ptr->empty && !check_bounds_sanity(*problem_ptr)) { return false; }
   // if (!presolve_timer.check_time_limit() && !context.settings.heuristics_only &&
   //     !problem_ptr->empty) {
@@ -556,7 +583,8 @@ solution_t<i_t, f_t> diversity_manager_t<i_t, f_t>::run_solver()
   population.timer        = timer;
   const f_t time_limit    = timer.remaining_time();
   const auto& hp          = context.settings.heuristic_params;
-  const f_t lp_time_limit = std::min(hp.root_lp_max_time, time_limit * hp.root_lp_time_ratio);
+  const f_t lp_time_limit = root_lp_wait_limit(
+    hp.root_lp_max_time, hp.root_lp_time_ratio, time_limit, problem_ptr->coefficients.size());
   // after every change to the problem, we should resize all the relevant vars
   // we need to encapsulate that to prevent repetitions
   recombine_stats.reset();
@@ -616,18 +644,119 @@ solution_t<i_t, f_t> diversity_manager_t<i_t, f_t>::run_solver()
     pdlp_settings.num_gpus                = context.settings.num_gpus;
     pdlp_settings.presolver               = presolver_t::None;
     pdlp_settings.per_constraint_residual = true;
+    copy_barrier_tolerances(context.settings, pdlp_settings);
     set_pdlp_solver_mode(pdlp_settings);
-    timer_t lp_timer(lp_time_limit);
-    auto lp_result = solve_lp_with_method<i_t, f_t>(*problem_ptr, pdlp_settings, lp_timer);
 
-    // The concurrent root LP can fail to produce a usable solution -- e.g. the barrier
-    // hits a numerical error on an infeasible problem and PDLP returns NumericalError
-    // with empty primal/dual. In that case we must not copy or hand off the empty
-    // result (copying n elements from an empty buffer throws), and we must still
-    // release B&B's root-relaxation wait so it proceeds with its own dual-simplex root
-    // instead of spinning forever.
+    // Barrier runs as a task of its own, with all the time left. PDLP, if any, runs here beside it
+    // for at most lp_time_limit. The heuristics start after both; only a barrier on another GPU
+    // can go on beside them.
+    const int threads       = omp_in_parallel() ? omp_get_num_threads() : 1;
+    const bool only_barrier = pdlp_settings.method == method_t::Barrier;
+    const bool barrier_apart =
+      (only_barrier || pdlp_settings.method == method_t::Concurrent) &&
+      pdlp::should_enable_concurrent_barrier(problem_ptr->coefficients.size(),
+                                             only_barrier ? -1 : pdlp_settings.large_nnz_threshold,
+                                             true,
+                                             threads);
+    root_lp_race.restart(barrier_apart && !only_barrier ? 2 : 1);
+    if (barrier_apart) {
+      auto barrier_settings            = pdlp_settings;
+      barrier_settings.time_limit      = timer.remaining_time();
+      barrier_settings.concurrent_halt = &root_barrier_halt;
+      root_barrier =
+        std::make_unique<background_barrier_t<i_t, f_t>>(*problem_ptr, barrier_settings);
+      // Nothing of the heuristics is left on the GPU when barrier begins
+      problem_ptr->handle_ptr->sync_stream();
+      root_barrier_gate.queue();
+      auto* dm = this;
+#pragma omp task default(none) firstprivate(dm)
+      {
+        dm->run_root_barrier();
+      }
+      pdlp_settings.method = method_t::PDLP;
+    }
+
+    timer_t lp_timer(lp_time_limit);
+    optimization_problem_solution_t<i_t, f_t> lp_result{pdlp_termination_status_t::NumericalError,
+                                                        problem_ptr->handle_ptr->get_stream()};
+    if (!barrier_apart || !only_barrier) {
+      auto lp_solution  = solve_lp_with_method<i_t, f_t>(*problem_ptr, pdlp_settings, lp_timer);
+      const auto& info  = lp_solution.get_additional_termination_information();
+      const auto method = info.solved_by != method_t::Unset              ? info.solved_by
+                          : pdlp_settings.method == method_t::Concurrent ? method_t::PDLP
+                                                                         : pdlp_settings.method;
+      root_lp_result_t<i_t, f_t> result{.method             = method,
+                                        .status             = lp_solution.get_termination_status(),
+                                        .user_objective     = lp_solution.get_objective_value(),
+                                        .iterations         = info.number_of_steps_taken,
+                                        .time               = f_t(lp_timer.elapsed_time()),
+                                        .l2_primal_residual = info.l2_primal_residual,
+                                        .l2_dual_residual   = info.l2_dual_residual};
+      if (result.converged()) {
+        const auto stream = problem_ptr->handle_ptr->get_stream();
+        result.x          = host_copy(lp_solution.get_primal_solution(), stream);
+        result.y          = host_copy(lp_solution.get_dual_solution(), stream);
+        result.z          = host_copy(lp_solution.get_reduced_cost(), stream);
+        if (problem_ptr->maximize) { result.negate_duals(); }
+      }
+      finish_root_lp(result);
+      lp_result.copy_from(problem_ptr->handle_ptr, lp_solution);
+    }
+    const int heuristics_gpu = problem_ptr->handle_ptr->get_device();
+    const bool shared_gpu =
+      barrier_apart && root_barrier_shares_gpu(pdlp_settings.num_gpus, heuristics_gpu);
+    if (barrier_apart) {
+      // Without branch and bound nobody else needs barrier: the cap holds
+      const bool has_branch_and_bound =
+        problem_ptr->set_root_relaxation_solution_callback != nullptr;
+      const bool until_its_end =
+        has_branch_and_bound &&
+        (shared_gpu || hp.root_lp_max_time == f_t(root_lp_wait_for_barrier));
+      const auto barrier_needed = [&]() {
+        const bool out_of_time =
+          until_its_end ? timer.check_time_limit() : !only_barrier || lp_timer.check_time_limit();
+        return !out_of_time && root_barrier_halt.load() == 0 && !simplex_solution_exists.load() &&
+               !context.preempt_heuristic_solver_.load();
+      };
+      if (shared_gpu) {
+        // A barrier that nobody needs is told to stop, but its end still has to come
+        const auto may_start = [&]() {
+          const bool needed = barrier_needed();
+          if (!needed) { root_barrier_halt = 1; }
+          return root_barrier_gate.wait_is_over(needed);
+        };
+        if (!may_start()) {
+          CUOPT_LOG_INFO("Root LP: GPU heuristics held while Barrier uses the GPU");
+          while (!may_start()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+          CUOPT_LOG_INFO("Root LP: GPU heuristics released after %.2fs, Barrier is off the GPU",
+                         lp_timer.elapsed_time());
+        }
+      } else {
+        while (!root_barrier->finished() && barrier_needed()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+    }
+    if (barrier_apart && root_barrier->finished() &&
+        root_barrier->status() == pdlp_termination_status_t::Optimal) {
+      lp_result.copy_from(problem_ptr->handle_ptr, root_barrier->solution(*problem_ptr));
+    }
+    if (problem_ptr->set_root_relaxation_solution_callback == nullptr) {
+      root_barrier_halt = 1;
+    } else if (barrier_apart && !shared_gpu && !root_barrier->finished() &&
+               root_barrier_halt.load() == 0) {
+      CUOPT_LOG_INFO("Root LP: heuristics start without it after %.2fs, Barrier goes on",
+                     lp_timer.elapsed_time());
+    }
+
+    // The root LP can fail to produce a usable solution -- e.g. PDLP returns NumericalError with
+    // empty primal/dual on an infeasible problem, or barrier is still running. Then the
+    // heuristics go on without it; copying n elements from an empty buffer throws.
     const bool root_lp_usable =
       lp_result.get_termination_status() != pdlp_termination_status_t::NumericalError &&
+      lp_result.get_termination_status() != pdlp_termination_status_t::ConcurrentLimit &&
       lp_result.get_primal_solution().size() == lp_optimal_solution.size() &&
       lp_result.get_dual_solution().size() == lp_dual_optimal_solution.size();
 
@@ -657,21 +786,9 @@ solution_t<i_t, f_t> diversity_manager_t<i_t, f_t>::run_solver()
     ls.lp_optimal_exists = true;
     if (!use_staged_simplex_solution) {
       if (!root_lp_usable) {
-        // The concurrent root LP produced no usable solution. Do not hand an empty
-        // solution to B&B; instead release its root-relaxation wait loop so it falls
-        // back to its own dual-simplex root rather than deadlocking.
-        CUOPT_LOG_DEBUG("Root LP produced no usable solution (status %d); releasing B&B root solve",
+        CUOPT_LOG_DEBUG("The heuristics start without a root LP solution (status %d)",
                         (int)lp_result.get_termination_status());
         ls.lp_optimal_exists = false;
-        if (context.branch_and_bound_ptr != nullptr) {
-          context.branch_and_bound_ptr->set_root_concurrent_halt(1);
-        }
-      } else if (lp_result.get_termination_status() == pdlp_termination_status_t::Optimal) {
-        solution_t<i_t, f_t> lp_sol(*problem_ptr);
-        lp_sol.copy_new_assignment(lp_optimal_solution);
-        const bool consider_integrality = false;
-        lp_sol.compute_feasibility(consider_integrality);
-        if (lp_sol.get_feasible()) { set_new_user_bound(lp_result.get_objective_value()); }
       } else if (lp_result.get_termination_status() ==
                  pdlp_termination_status_t::PrimalInfeasible) {
         CUOPT_LOG_ERROR("Problem is primal infeasible, continuing anyway!");
@@ -687,43 +804,9 @@ solution_t<i_t, f_t> diversity_manager_t<i_t, f_t>::run_solver()
       }
     }
 
-    // Hand the root relaxation off to branch and bound when we have a usable solution
-    // (sets root_crossover_solution_set_, releasing B&B's wait). When the root LP failed
-    // the wait is instead released above via set_root_concurrent_halt, and a staged
-    // dual-simplex solution is owned by B&B already, so neither needs this hand-off.
-    if (!use_staged_simplex_solution && root_lp_usable &&
-        problem_ptr->set_root_relaxation_solution_callback != nullptr) {
-      auto& d_primal_solution = lp_result.get_primal_solution();
-      auto& d_dual_solution   = lp_result.get_dual_solution();
-      auto& d_reduced_costs   = lp_result.get_reduced_cost();
-
-      std::vector<f_t> host_primal(d_primal_solution.size());
-      std::vector<f_t> host_dual(d_dual_solution.size());
-      std::vector<f_t> host_reduced_costs(d_reduced_costs.size());
-      raft::copy(host_primal.data(),
-                 d_primal_solution.data(),
-                 d_primal_solution.size(),
-                 problem_ptr->handle_ptr->get_stream());
-      raft::copy(host_dual.data(),
-                 d_dual_solution.data(),
-                 d_dual_solution.size(),
-                 problem_ptr->handle_ptr->get_stream());
-      raft::copy(host_reduced_costs.data(),
-                 d_reduced_costs.data(),
-                 d_reduced_costs.size(),
-                 problem_ptr->handle_ptr->get_stream());
-      problem_ptr->handle_ptr->sync_stream();
-
-      // PDLP returns user-space objective (it applies objective_scaling_factor internally)
-      auto user_obj   = lp_result.get_objective_value();
-      auto solver_obj = problem_ptr->get_solver_obj_from_user_obj(user_obj);
-      auto iterations = lp_result.get_additional_termination_information().number_of_steps_taken;
-      auto method     = lp_result.get_additional_termination_information().solved_by;
-      // Set for the B&B (param4 expects solver space, param5 expects user space)
-      problem_ptr->set_root_relaxation_solution_callback(
-        host_primal, host_dual, host_reduced_costs, solver_obj, user_obj, iterations, method);
-    }
-
+    // The primal objective of PDLP or barrier is not published as the MIP bound: at their
+    // tolerances it can lie above the LP optimum, and it would stay as the final bound when branch
+    // and bound stops at the root. Only branch and bound and the root simplex report a bound.
     if (!use_staged_simplex_solution && root_lp_usable) {
       // in case the pdlp returned var boudns that are out of bounds
       clamp_within_var_bounds(lp_optimal_solution, problem_ptr, problem_ptr->handle_ptr);
@@ -1065,6 +1148,58 @@ std::pair<solution_t<i_t, f_t>, bool> diversity_manager_t<i_t, f_t>::recombine(
 }
 
 template <typename i_t, typename f_t>
+void diversity_manager_t<i_t, f_t>::finish_root_lp(const root_lp_result_t<i_t, f_t>& result)
+{
+  const auto action = root_lp_race.finish(result.converged());
+  // A solver stopped because another one has the root has nothing to say
+  if (result.status != pdlp_termination_status_t::ConcurrentLimit) {
+    CUOPT_LOG_INFO("Root LP: %s%s",
+                   result.to_string().c_str(),
+                   action == root_lp_action_t::HAND_OVER ? " (used)" : "");
+  }
+  if (action == root_lp_action_t::HAND_OVER) {
+    // The other solver is not needed any more
+    (result.method == method_t::Barrier ? global_concurrent_halt : root_barrier_halt) = 1;
+    // Releases branch and bound's wait for the root relaxation
+    if (problem_ptr->set_root_relaxation_solution_callback != nullptr) {
+      problem_ptr->set_root_relaxation_solution_callback(
+        result.x,
+        result.y,
+        result.z,
+        problem_ptr->get_solver_obj_from_user_obj(result.user_objective),
+        result.user_objective,
+        result.iterations,
+        result.method);
+    }
+  } else if (action == root_lp_action_t::GIVE_UP && context.branch_and_bound_ptr != nullptr) {
+    // Same, but its own dual simplex has to solve the root
+    context.branch_and_bound_ptr->set_root_relaxation_unavailable();
+  }
+}
+
+template <typename i_t, typename f_t>
+void diversity_manager_t<i_t, f_t>::run_root_barrier()
+{
+  {
+    // Withdrawn means halted before: run() returns without using the GPU
+    const root_barrier_gate_t::turn_t turn(root_barrier_gate);
+    cuopt_assert(turn.granted() || root_barrier_halt.load() != 0, "barrier withdrawn, not halted");
+    root_barrier->run();
+  }
+  const auto& sol = root_barrier->host_solution();
+  finish_root_lp({.method             = method_t::Barrier,
+                  .status             = root_barrier->status(),
+                  .user_objective     = sol.user_objective,
+                  .iterations         = sol.iterations,
+                  .time               = f_t(root_barrier->solve_time()),
+                  .l2_primal_residual = sol.l2_primal_residual,
+                  .l2_dual_residual   = sol.l2_dual_residual,
+                  .x                  = sol.x,
+                  .y                  = sol.y,
+                  .z                  = sol.z});
+}
+
+template <typename i_t, typename f_t>
 void diversity_manager_t<i_t, f_t>::set_simplex_solution(const std::vector<f_t>& solution,
                                                          const std::vector<f_t>& dual_solution,
                                                          f_t objective)
@@ -1072,6 +1207,7 @@ void diversity_manager_t<i_t, f_t>::set_simplex_solution(const std::vector<f_t>&
   CUOPT_LOG_DEBUG("Setting simplex solution with objective %f", objective);
   std::lock_guard<std::mutex> lock(relaxed_solution_mutex);
   global_concurrent_halt = 1;
+  root_barrier_halt      = 1;
   cuopt_assert(lp_optimal_solution.size() == solution.size(), "Assignment size mismatch");
   cuopt_assert(problem_ptr->n_constraints == dual_solution.size(), "Dual assignment size mismatch");
   staged_simplex_solution      = solution;

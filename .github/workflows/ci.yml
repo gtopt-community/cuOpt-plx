@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+# Checks of the fork that need no GPU and no CUDA: the numbers of the C API
+# and the gtopt-lu adapter.  The library and its test programs are built and
+# run by hand on NVIDIA GPUs (results in RELEASE-NOTES-plx.*.md).
+name: ci
+
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  no-gpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: g++-15
+        run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get -o Acquire::Retries=3 update -q
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends g++-15 ninja-build
+      - name: no two C API attributes or statuses share a number
+        run: cmake -P ci/plx/check_api_numbers.cmake
+      - name: build gtopt-lu and its adapter
+        run: |
+          cmake -S ci/plx -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-15
+          cmake --build build -j "$(nproc)"

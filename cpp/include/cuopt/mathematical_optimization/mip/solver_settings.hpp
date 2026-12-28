@@ -148,9 +148,31 @@ class mip_solver_settings_t {
   i_t mip_batch_pdlp_reliability_branching{
     0};  // 0 = DS only, 1 = cooperative DS + PDLP, 2 = batch PDLP only
   i_t strong_branching_simplex_iteration_limit = -1;
-  i_t num_gpus                                 = 1;
+  // Simplex iterations of all the LPs of strong branching at the root together. The variables with
+  // the best single-pivot estimates go first, the ones left keep their estimate. -1: no limit.
+  i_t strong_branching_total_iteration_limit = -1;
+  // Simplex iterations of the trial LPs of reliability branching in the tree: this number plus half
+  // of the iterations of the node LPs. -1: automatic.
+  i_t reliability_branching_iteration_limit = -1;
+  i_t num_gpus                              = 1;
+  // User interrupt flag (cuOptSetInterruptFlag): non-owning, read only. It only stops the repair of
+  // the final point. nullptr: no flag.
+  const int* user_interrupt = nullptr;
   method_t method{method_t::Concurrent};
   i_t large_nnz_threshold{50'000'000};
+  // Crossover of the root LP solution of PDLP or barrier; same meaning and
+  // defaults as in pdlp_solver_settings_t.
+  i_t crossover_cleanup{1};
+  i_t crossover_backend{0};
+  i_t crossover_highs_cleanup{1};
+  std::string crossover_highs_library{};
+  // Precision of the barrier on the root LP; same meaning and defaults as in
+  // pdlp_solver_settings_t.
+  f_t barrier_feasibility_tolerance{1e-8};
+  f_t barrier_complementarity_tolerance{1e-8};
+  f_t barrier_objective_gap_tolerance{0.0};
+  // Same meaning and default as in pdlp_solver_settings_t.
+  f_t barrier_adat_diagonal_shift{-1.0};
   bool log_to_console = true;
 
   std::string log_file;

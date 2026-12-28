@@ -123,6 +123,79 @@ class cli_test_t : public ::testing::Test {
   }
 };
 
+// --gpu-memory-limit: a solve that fits is the same solve, one that does not fit fails
+TEST_F(cli_test_t, gpu_memory_limit)
+{
+  int exit_code = -1;
+  auto output   = run_cli_with_exit_code(
+    {mps_file.string(), "--method", "3", "--gpu-memory-limit", "2"}, "", exit_code);
+  EXPECT_EQ(exit_code, 0) << output;
+  EXPECT_NE(output.find("Optimal"), std::string::npos) << output;
+  const std::string label = "GPU memory pool: peak ";
+  const auto p            = output.find(label);
+  ASSERT_NE(p, std::string::npos) << output;
+  const double peak = std::stod(output.substr(p + label.size()));
+  EXPECT_GT(peak, 0.0);
+  EXPECT_LE(peak, 2.0);
+
+  // No limit, the default: no message
+  output = run_cli_with_exit_code({mps_file.string(), "--method", "3"}, "", exit_code);
+  EXPECT_EQ(exit_code, 0) << output;
+  EXPECT_EQ(output.find(label), std::string::npos) << output;
+}
+
+TEST_F(cli_test_t, gpu_memory_limit_too_small)
+{
+  // The factor of a 3000 x 3000 dense matrix takes 36 MB, one block of the pool holds 33.6 MB
+  const auto big = test_dir / "big.mps";
+  {
+    const int n = 3000;
+    std::ofstream mps(big);
+    mps << "NAME BIG\nROWS\n N OBJ\n";
+    for (int i = 0; i < n; ++i) {
+      mps << " G R" << i << "\n";
+    }
+    mps << "COLUMNS\n";
+    for (int j = 0; j < n; ++j) {
+      mps << " X" << j << " OBJ " << 1 + j % 7 << "\n";
+      for (int k = 0; k < 100; ++k) {
+        mps << " X" << j << " R" << (j * 13 + k * 29) % n << " " << 1 + (j + k) % 5 << "\n";
+      }
+    }
+    mps << "RHS\n";
+    for (int i = 0; i < n; ++i) {
+      mps << " RHS1 R" << i << " " << 10 + i % 11 << "\n";
+    }
+    mps << "ENDATA\n";
+  }
+  const std::vector<std::string> args{
+    big.string(), "--method", "3", "--presolve", "0", "--crossover", "false"};
+  int exit_code = -1;
+  auto output   = run_cli_with_exit_code(args, "", exit_code);
+  EXPECT_EQ(exit_code, 0) << output;
+  EXPECT_NE(output.find("Optimal"), std::string::npos) << output;
+
+  auto limited = args;
+  limited.insert(limited.end(), {"--gpu-memory-limit", "0.04"});
+  output = run_cli_with_exit_code(limited, "", exit_code);
+  EXPECT_EQ(output.find("Optimal solution found"), std::string::npos) << output;
+  const std::string label = "GPU memory pool: peak ";
+  const auto p            = output.find(label);
+  ASSERT_NE(p, std::string::npos) << output;
+  EXPECT_LE(std::stod(output.substr(p + label.size())), 0.04) << output;
+}
+
+TEST_F(cli_test_t, gpu_memory_limit_rejects_bad_values)
+{
+  // 1 is an error message; an uncaught exception ends the program with another code
+  for (const char* value : {"-1", "nan", "much", "0.02", "2GB", "1e999"}) {
+    int exit_code = 0;
+    const auto output =
+      run_cli_with_exit_code({mps_file.string(), "--gpu-memory-limit", value}, "", exit_code);
+    EXPECT_EQ(exit_code, 1) << value << ": " << output;
+  }
+}
+
 TEST_F(cli_test_t, basic_usage)
 {
   auto output = run_cli({mps_file.string()});
@@ -235,7 +308,7 @@ TEST_F(cli_test_t, cudss_threading_layer_fallback_does_not_crash)
                             "0",
                             "--solution-file",
                             expected_sol_file.string()},
-                           "CUDSS_THREADING_LIB=/nonexistent/libcudss_mtlayer_gomp.so.0",
+                           "CUDSS_THREADING_LIB=/nonexistent/libcudss_mtlayer_gomp.so.1",
                            exit_code);
   std::cout << "Output: " << output << std::endl;
 

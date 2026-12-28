@@ -8,6 +8,7 @@
 #include <dual_simplex/right_looking_lu.hpp>
 #include <math_optimization/tic_toc.hpp>
 #include <utilities/memory_instrumentation.hpp>
+#include <utilities/user_interrupt.hpp>
 
 #include <raft/core/nvtx.hpp>
 
@@ -857,9 +858,7 @@ i_t right_looking_lu(const csc_matrix_t<i_t, f_t>& A,
 
   i_t pivots = 0;
   for (i_t k = 0; k < n; ++k) {
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-      return CONCURRENT_HALT_RETURN;
-    }
+    if (cuopt::halt_requested(settings)) { return CONCURRENT_HALT_RETURN; }
     if (toc(start_time) > settings.time_limit) { return TIME_LIMIT_RETURN; }
     // Find pivot that satisfies
     // abs(pivot) >= abstol,
@@ -1072,7 +1071,7 @@ i_t right_looking_lu_row_permutation_only(const csc_matrix_t<i_t, f_t>& A,
       last_print = tic();
     }
     if (toc(start_time) > settings.time_limit) { return TIME_LIMIT_RETURN; }
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
+    if (cuopt::halt_requested(settings)) {
       if (!settings.inside_mip) { settings.log.printf("Concurrent halt\n"); }
       return CONCURRENT_HALT_RETURN;
     }
@@ -1715,9 +1714,7 @@ i_t right_looking_ldlt(const csc_matrix_t<i_t, f_t>& A,
 
   i_t pivots = 0;
   for (i_t k = 0; k < n; ++k) {
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-      return CONCURRENT_HALT_RETURN;
-    }
+    if (cuopt::halt_requested(settings)) { return CONCURRENT_HALT_RETURN; }
     if (toc(start_time) > settings.time_limit) { return TIME_LIMIT_RETURN; }
 
     // Find symmetric pivot

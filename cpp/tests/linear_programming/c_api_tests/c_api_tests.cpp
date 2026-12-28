@@ -7,7 +7,9 @@
 
 #include "c_api_tests.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -28,11 +30,48 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <dlfcn.h>
+
 using ::testing::ElementsAreArray;
 
 TEST(c_api, int_size) { EXPECT_EQ(test_int_size(), sizeof(int32_t)); }
 
 TEST(c_api, float_size) { EXPECT_EQ(test_float_size(), sizeof(double)); }
+
+// As a program does that also runs with a cuOpt without the function
+TEST(c_api, fork_revision)
+{
+  const auto fork_revision =
+    reinterpret_cast<decltype(&cuOptGetForkRevision)>(dlsym(RTLD_DEFAULT, "cuOptGetForkRevision"));
+  ASSERT_NE(fork_revision, nullptr);
+  cuopt_int_t revision = 0;
+  EXPECT_EQ(fork_revision(&revision), CUOPT_SUCCESS);
+  EXPECT_EQ(revision, 6);
+  EXPECT_EQ(fork_revision(nullptr), CUOPT_INVALID_ARGUMENT);
+}
+
+// A host without a GPU gets an error code, not an exception through the C interface
+TEST(c_api, no_gpu_is_an_error_code)
+{
+  const std::string file =
+    cuopt::test::get_rapids_dataset_root_dir() + "/linear_programming/afiro_original.mps";
+  // CUDA reads the variable once, so this needs a process of its own
+  testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+    {
+      setenv("CUDA_VISIBLE_DEVICES", "", 1);
+      cuOptOptimizationProblem problem = nullptr;
+      cuOptSolverSettings settings     = nullptr;
+      cuOptSolution solution           = nullptr;
+      // The problem is kept in host memory, for a remote solver
+      if (cuOptReadProblem(file.c_str(), &problem) != CUOPT_SUCCESS) { std::_Exit(1); }
+      if (cuOptCreateSolverSettings(&settings) != CUOPT_SUCCESS) { std::_Exit(2); }
+      const auto error = cuOptSolve(problem, settings, &solution);
+      std::_Exit(error == CUOPT_VALIDATION_ERROR && solution == nullptr ? 0 : 3);
+    },
+    testing::ExitedWithCode(0),
+    "");
+}
 
 TEST(c_api, afiro)
 {
@@ -82,10 +121,10 @@ INSTANTIATE_TEST_SUITE_P(
   TimeLimitTestFixture,
   ::testing::Values(
     std::make_tuple("/linear_programming/square41/square41.mps",
-                    5,
+                    2,
                     CUOPT_METHOD_DUAL_SIMPLEX),  // LP, Dual Simplex
-    std::make_tuple("/linear_programming/square41/square41.mps", 5, CUOPT_METHOD_PDLP),  // LP, PDLP
-    std::make_tuple("/mip/supportcase22.mps", 15, CUOPT_METHOD_DUAL_SIMPLEX)             // MIP
+    std::make_tuple("/linear_programming/square41/square41.mps", 0.5, CUOPT_METHOD_PDLP),
+    std::make_tuple("/mip/supportcase22.mps", 15, CUOPT_METHOD_DUAL_SIMPLEX)  // MIP
     ));
 
 TEST(c_api, iteration_limit)
@@ -109,6 +148,56 @@ TEST(c_api, solve_time_bb_preemption)
   EXPECT_GT(solve_time, 0);  // solve time should not be equal to 0, even on very simple instances
   // solved by B&B before the diversity solver has time to run
 }
+
+class MipPreemptionTest : public ::testing::TestWithParam<cuopt_int_t> {
+ protected:
+  cuOptOptimizationProblem problem{nullptr};
+  cuOptSolverSettings settings{nullptr};
+  cuOptSolution solution{nullptr};
+
+  void TearDown() override
+  {
+    if (solution) { cuOptDestroySolution(&solution); }
+    if (settings) { cuOptDestroySolverSettings(&settings); }
+    if (problem) { cuOptDestroyProblem(&problem); }
+  }
+};
+
+TEST_P(MipPreemptionTest, improves_feasible_start_before_stopping)
+{
+  const auto filename = cuopt::test::get_rapids_dataset_root_dir() + "/mip/bb_optimality.mps";
+  ASSERT_EQ(cuOptReadProblem(filename.c_str(), &problem), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptCreateSolverSettings(&settings), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetIntegerParameter(settings, CUOPT_PRESOLVE, CUOPT_PRESOLVE_OFF), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetIntegerParameter(settings, CUOPT_MIP_DETERMINISM_MODE, GetParam()),
+            CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetIntegerParameter(settings, CUOPT_NUM_CPU_THREADS, 8), CUOPT_SUCCESS);
+
+  // Minimize x + y with x + 2y >= 3 and nonnegative integer variables.
+  const cuopt_float_t start[] = {3, 0};
+  ASSERT_EQ(cuOptAddMIPStart(settings, start, 2), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSolve(problem, settings, &solution), CUOPT_SUCCESS);
+
+  cuopt_int_t status;
+  cuopt_float_t x[2], objective, bound;
+  ASSERT_EQ(cuOptGetTerminationStatus(solution, &status), CUOPT_SUCCESS);
+  ASSERT_EQ(status, CUOPT_TERMINATION_STATUS_OPTIMAL);
+  ASSERT_EQ(cuOptGetObjectiveValue(solution, &objective), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptGetSolutionBound(solution, &bound), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptGetPrimalSolution(solution, x), CUOPT_SUCCESS);
+  EXPECT_NEAR(objective, 2.0, 1e-6);
+  EXPECT_NEAR(bound, objective, 1e-6);
+  EXPECT_NEAR(x[0] + x[1], objective, 1e-6);
+  EXPECT_GE(x[0] + 2 * x[1], 3.0 - 1e-6);
+  for (auto value : x) {
+    EXPECT_GE(value, -1e-6);
+    EXPECT_NEAR(value, std::round(value), 1e-6);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(c_api,
+                         MipPreemptionTest,
+                         ::testing::Values(CUOPT_MODE_OPPORTUNISTIC, CUOPT_MODE_DETERMINISTIC));
 
 TEST(c_api, bad_parameter_name) { EXPECT_EQ(test_bad_parameter_name(), CUOPT_INVALID_ARGUMENT); }
 
@@ -1223,6 +1312,66 @@ TEST(c_api, lp_solution_attributes)
             CUOPT_INVALID_ARGUMENT);
 }
 
+// The status of an LP solve does not say which tolerances the point meets; these attributes do
+TEST(c_api, lp_stopping_criterion_attributes)
+{
+  struct case_t {
+    cuopt_int_t method;
+    cuopt_int_t crossover;
+    double feasibility_tolerance;
+    cuopt_int_t criterion;
+  };
+  const std::string file =
+    cuopt::test::get_rapids_dataset_root_dir() + "/linear_programming/afiro_original.mps";
+  for (const case_t& c :
+       {case_t{CUOPT_METHOD_BARRIER, 0, 1e-8, CUOPT_LP_STOPPING_CRITERION_REQUESTED},
+        case_t{CUOPT_METHOD_BARRIER, 0, 1e-16, CUOPT_LP_STOPPING_CRITERION_DEFAULT},
+        case_t{CUOPT_METHOD_BARRIER, 1, 1e-8, CUOPT_LP_STOPPING_CRITERION_VERTEX},
+        case_t{CUOPT_METHOD_DUAL_SIMPLEX, 0, 1e-8, CUOPT_LP_STOPPING_CRITERION_VERTEX},
+        case_t{CUOPT_METHOD_PDLP, 0, 1e-8, CUOPT_LP_STOPPING_CRITERION_REQUESTED},
+        case_t{CUOPT_METHOD_PDLP, 1, 1e-8, CUOPT_LP_STOPPING_CRITERION_VERTEX}}) {
+    SCOPED_TRACE("method " + std::to_string(c.method) + " crossover " +
+                 std::to_string(c.crossover) + " tolerance " +
+                 std::to_string(c.feasibility_tolerance));
+    cuOptOptimizationProblem problem = nullptr;
+    cuOptSolverSettings settings     = nullptr;
+    cuOptSolution raw_solution       = nullptr;
+    ASSERT_EQ(cuOptReadProblem(file.c_str(), &problem), CUOPT_SUCCESS);
+    ASSERT_EQ(cuOptCreateSolverSettings(&settings), CUOPT_SUCCESS);
+    EXPECT_EQ(cuOptSetIntegerParameter(settings, CUOPT_METHOD, c.method), CUOPT_SUCCESS);
+    EXPECT_EQ(cuOptSetIntegerParameter(settings, CUOPT_PRESOLVE, CUOPT_PRESOLVE_OFF),
+              CUOPT_SUCCESS);
+    EXPECT_EQ(cuOptSetIntegerParameter(settings, CUOPT_CROSSOVER, c.crossover), CUOPT_SUCCESS);
+    EXPECT_EQ(cuOptSetFloatParameter(
+                settings, CUOPT_BARRIER_FEASIBILITY_TOLERANCE, c.feasibility_tolerance),
+              CUOPT_SUCCESS);
+    ASSERT_EQ(cuOptSolve(problem, settings, &raw_solution), CUOPT_SUCCESS);
+    scoped_solution_t scoped(raw_solution);
+    cuOptDestroyProblem(&problem);
+    cuOptDestroySolverSettings(&settings);
+
+    cuopt_int_t status = -1;
+    ASSERT_EQ(cuOptGetTerminationStatus(scoped.get(), &status), CUOPT_SUCCESS);
+    ASSERT_EQ(status, CUOPT_TERMINATION_STATUS_OPTIMAL);
+    cuopt_int_t criterion = -1;
+    ASSERT_EQ(cuOptGetSolutionIntAttribute(
+                scoped.get(), CUOPT_SOLUTION_ATTR_LP_STOPPING_CRITERION, &criterion),
+              CUOPT_SUCCESS);
+    EXPECT_EQ(criterion, c.criterion);
+    cuopt_float_t gap = std::nan("");
+    const auto rc     = cuOptGetSolutionFloatAttribute(
+      scoped.get(), CUOPT_SOLUTION_ATTR_LP_RELATIVE_OBJECTIVE_GAP, &gap);
+    if (c.criterion == CUOPT_LP_STOPPING_CRITERION_VERTEX) {
+      // the gap of the point before crossover is not the vertex's
+      EXPECT_EQ(rc, CUOPT_INVALID_ARGUMENT);
+    } else {
+      ASSERT_EQ(rc, CUOPT_SUCCESS);
+      EXPECT_GE(gap, 0.0);
+      EXPECT_LE(gap, 1e-4);
+    }
+  }
+}
+
 TEST(c_api, mip_solution_attributes)
 {
   cuOptSolution raw_solution = solve_tiny_problem(true);
@@ -1254,6 +1403,10 @@ TEST(c_api, mip_solution_attributes)
   cuopt_float_t as_float = 0;
   EXPECT_EQ(cuOptGetSolutionFloatAttribute(solution, CUOPT_SOLUTION_ATTR_LP_GAP, &as_float),
             CUOPT_INVALID_ARGUMENT);
+  cuopt_int_t as_int = 0;
+  EXPECT_EQ(
+    cuOptGetSolutionIntAttribute(solution, CUOPT_SOLUTION_ATTR_LP_STOPPING_CRITERION, &as_int),
+    CUOPT_INVALID_ARGUMENT);
 }
 
 // =============================================================================
@@ -1465,4 +1618,309 @@ TEST(c_api, multi_gpu_pdlp_create_problem_row_sense)
   cuopt_float_t objective = 0.0;
   ASSERT_EQ(cuOptGetObjectiveValue(handles.solution, &objective), CUOPT_SUCCESS);
   EXPECT_NEAR(objective, -1.0, 1e-3);
+}
+
+// ---- cuOptSetInterruptFlag ----
+namespace {
+
+// A balanced transportation LP (supply rows <=, demand rows >=) with deterministic pseudo-random
+// costs: degenerate enough that barrier needs a few iterations and crossover has work to do.
+struct interrupt_lp_t {
+  cuOptOptimizationProblem problem{nullptr};
+  cuOptSolverSettings settings{nullptr};
+  cuOptSolution solution{nullptr};
+  ~interrupt_lp_t()
+  {
+    cuOptDestroyProblem(&problem);
+    cuOptDestroySolverSettings(&settings);
+    cuOptDestroySolution(&solution);
+  }
+};
+
+void make_transport_lp(interrupt_lp_t& lp, int sources = 60, int sinks = 60)
+{
+  const int n = sources * sinks;
+  const int m = sources + sinks;
+  std::vector<cuopt_float_t> cost(n);
+  unsigned state = 12345U;
+  for (auto& c : cost) {
+    state = state * 1103515245U + 12345U;
+    c     = 1.0 + static_cast<double>((state >> 16) % 1000) / 10.0;
+  }
+  std::vector<cuopt_int_t> offsets{0};
+  std::vector<cuopt_int_t> cols;
+  std::vector<cuopt_float_t> vals;
+  std::vector<char> sense;
+  std::vector<cuopt_float_t> rhs;
+  for (int i = 0; i < sources; ++i) {
+    for (int j = 0; j < sinks; ++j) {
+      cols.push_back(i * sinks + j);
+      vals.push_back(1.0);
+    }
+    offsets.push_back(static_cast<cuopt_int_t>(cols.size()));
+    sense.push_back(CUOPT_LESS_THAN);
+    rhs.push_back(10.0 + i % 7);
+  }
+  double supply = 0.0;
+  for (auto r : rhs) {
+    supply += r;
+  }
+  for (int j = 0; j < sinks; ++j) {
+    for (int i = 0; i < sources; ++i) {
+      cols.push_back(i * sinks + j);
+      vals.push_back(1.0);
+    }
+    offsets.push_back(static_cast<cuopt_int_t>(cols.size()));
+    sense.push_back(CUOPT_GREATER_THAN);
+    rhs.push_back(supply / sinks);
+  }
+  std::vector<cuopt_float_t> lower(n, 0.0);
+  std::vector<cuopt_float_t> upper(n, CUOPT_INFINITY);
+  std::vector<char> types(n, CUOPT_CONTINUOUS);
+  ASSERT_EQ(cuOptCreateProblem(m,
+                               n,
+                               CUOPT_MINIMIZE,
+                               0.0,
+                               cost.data(),
+                               offsets.data(),
+                               cols.data(),
+                               vals.data(),
+                               sense.data(),
+                               rhs.data(),
+                               lower.data(),
+                               upper.data(),
+                               types.data(),
+                               &lp.problem),
+            CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptCreateSolverSettings(&lp.settings), CUOPT_SUCCESS);
+}
+
+cuopt_int_t solve_status(interrupt_lp_t& lp, double* objective = nullptr, double* seconds = nullptr)
+{
+  EXPECT_EQ(cuOptSolve(lp.problem, lp.settings, &lp.solution), CUOPT_SUCCESS);
+  cuopt_int_t status = -1;
+  EXPECT_EQ(cuOptGetTerminationStatus(lp.solution, &status), CUOPT_SUCCESS);
+  if (objective != nullptr) {
+    EXPECT_EQ(cuOptGetObjectiveValue(lp.solution, objective), CUOPT_SUCCESS);
+  }
+  if (seconds != nullptr) { EXPECT_EQ(cuOptGetSolveTime(lp.solution, seconds), CUOPT_SUCCESS); }
+  return status;
+}
+
+// Log callback that raises the interrupt flag at a given point of the solve.
+struct interrupt_trigger_t {
+  int flag{0};
+  int at_barrier_iteration{-1};       // raise at this barrier iteration row (-1: never)
+  const char* at_line{nullptr};       // raise on a line containing this text
+  double sleep_on_line_seconds{0.0};  // instead of raising: sleep on that line
+  bool fired{false};
+};
+
+void interrupt_trigger_callback(const char* message, void* user_data)
+{
+  auto* t = static_cast<interrupt_trigger_t*>(user_data);
+  if (t->fired) { return; }
+  if (t->at_barrier_iteration >= 0) {
+    int iter        = -1;
+    double primal   = 0.0;
+    double dual     = 0.0;
+    const int items = std::sscanf(message, "%d %lf %lf", &iter, &primal, &dual);
+    if (items == 3 && iter >= t->at_barrier_iteration) {
+      t->fired = true;
+      __atomic_store_n(&t->flag, 1, __ATOMIC_RELAXED);
+    }
+    return;
+  }
+  if (t->at_line != nullptr && std::strstr(message, t->at_line) != nullptr) {
+    t->fired = true;
+    if (t->sleep_on_line_seconds > 0.0) {
+      std::this_thread::sleep_for(std::chrono::duration<double>(t->sleep_on_line_seconds));
+    } else {
+      __atomic_store_n(&t->flag, 1, __ATOMIC_RELAXED);
+    }
+  }
+}
+
+}  // namespace
+
+TEST(c_api, interrupt_flag_null_settings_rejected)
+{
+  int flag = 0;
+  EXPECT_EQ(cuOptSetInterruptFlag(nullptr, &flag), CUOPT_INVALID_ARGUMENT);
+}
+
+// A registered flag that stays 0 changes nothing: same status and objective as without it.
+TEST(c_api, interrupt_flag_zero_changes_nothing)
+{
+  for (cuopt_int_t method : {CUOPT_METHOD_BARRIER, CUOPT_METHOD_DUAL_SIMPLEX}) {
+    double plain_obj   = 0.0;
+    double flagged_obj = 0.0;
+    {
+      interrupt_lp_t lp;
+      make_transport_lp(lp);
+      ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_METHOD, method), CUOPT_SUCCESS);
+      EXPECT_EQ(solve_status(lp, &plain_obj), CUOPT_TERMINATION_STATUS_OPTIMAL);
+    }
+    {
+      interrupt_lp_t lp;
+      make_transport_lp(lp);
+      int flag = 0;
+      ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_METHOD, method), CUOPT_SUCCESS);
+      ASSERT_EQ(cuOptSetInterruptFlag(lp.settings, &flag), CUOPT_SUCCESS);
+      EXPECT_EQ(solve_status(lp, &flagged_obj), CUOPT_TERMINATION_STATUS_OPTIMAL);
+    }
+    EXPECT_NEAR(flagged_obj, plain_obj, 1e-9 * std::max(1.0, std::abs(plain_obj)))
+      << "method " << method;
+  }
+}
+
+// A flag raised before the solve stops every LP method at its first check.
+TEST(c_api, interrupt_flag_preset_stops_each_method)
+{
+  for (cuopt_int_t method : {CUOPT_METHOD_BARRIER,
+                             CUOPT_METHOD_DUAL_SIMPLEX,
+                             CUOPT_METHOD_PDLP,
+                             CUOPT_METHOD_CONCURRENT}) {
+    interrupt_lp_t lp;
+    make_transport_lp(lp);
+    int flag = 1;
+    ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_METHOD, method), CUOPT_SUCCESS);
+    ASSERT_EQ(cuOptSetInterruptFlag(lp.settings, &flag), CUOPT_SUCCESS);
+    double seconds = 0.0;
+    EXPECT_EQ(solve_status(lp, nullptr, &seconds), CUOPT_TERMINATION_STATUS_INTERRUPTED)
+      << "method " << method;
+    EXPECT_LT(seconds, 10.0) << "method " << method;
+  }
+}
+
+// Clearing the flag (NULL) restores the normal solve.
+TEST(c_api, interrupt_flag_cleared)
+{
+  interrupt_lp_t lp;
+  make_transport_lp(lp);
+  int flag = 1;
+  ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_METHOD, CUOPT_METHOD_BARRIER),
+            CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetInterruptFlag(lp.settings, &flag), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetInterruptFlag(lp.settings, nullptr), CUOPT_SUCCESS);
+  EXPECT_EQ(solve_status(lp), CUOPT_TERMINATION_STATUS_OPTIMAL);
+}
+
+// Raised mid-barrier (iteration 3): the solve stops there with INTERRUPTED, not later and not
+// OPTIMAL, and still returns a full-size primal vector.
+TEST(c_api, interrupt_flag_mid_barrier)
+{
+  double optimal = 0.0;
+  {
+    interrupt_lp_t ref;
+    make_transport_lp(ref);
+    ASSERT_EQ(cuOptSetIntegerParameter(ref.settings, CUOPT_METHOD, CUOPT_METHOD_BARRIER),
+              CUOPT_SUCCESS);
+    ASSERT_EQ(solve_status(ref, &optimal), CUOPT_TERMINATION_STATUS_OPTIMAL);
+  }
+  interrupt_lp_t lp;
+  make_transport_lp(lp);
+  interrupt_trigger_t trigger;
+  trigger.at_barrier_iteration = 3;
+  ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_METHOD, CUOPT_METHOD_BARRIER),
+            CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_CROSSOVER, 0), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetInterruptFlag(lp.settings, &trigger.flag), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetLogCallback(lp.settings, interrupt_trigger_callback, &trigger), CUOPT_SUCCESS);
+  EXPECT_EQ(solve_status(lp), CUOPT_TERMINATION_STATUS_INTERRUPTED);
+  EXPECT_TRUE(trigger.fired);
+  cuopt_int_t num_variables = 0;
+  ASSERT_EQ(cuOptGetNumVariables(lp.problem, &num_variables), CUOPT_SUCCESS);
+  std::vector<cuopt_float_t> x(num_variables);
+  EXPECT_EQ(cuOptGetPrimalSolution(lp.solution, x.data()), CUOPT_SUCCESS);
+}
+
+// Records the last barrier iteration row of the log.
+void last_barrier_iteration_callback(const char* message, void* user_data)
+{
+  int iter        = -1;
+  double primal   = 0.0;
+  double dual     = 0.0;
+  const int items = std::sscanf(message, "%d %lf %lf", &iter, &primal, &dual);
+  if (items == 3) { *static_cast<int*>(user_data) = iter; }
+}
+
+// Raised one iteration before barrier would converge: the best saved iterate (default precision)
+// comes back with INTERRUPTED, unscaled and uncrushed like an optimal point, so its objective is
+// at the barrier tolerance of the optimum.  Without the barrier's own interrupt exit the stop
+// would surface as a halted solve with no usable point.
+TEST(c_api, interrupt_flag_late_barrier_returns_best_iterate)
+{
+  double optimal = 0.0;
+  int last_iter  = -1;
+  {
+    interrupt_lp_t ref;
+    make_transport_lp(ref);
+    ASSERT_EQ(cuOptSetIntegerParameter(ref.settings, CUOPT_METHOD, CUOPT_METHOD_BARRIER),
+              CUOPT_SUCCESS);
+    ASSERT_EQ(cuOptSetIntegerParameter(ref.settings, CUOPT_CROSSOVER, 0), CUOPT_SUCCESS);
+    ASSERT_EQ(cuOptSetLogCallback(ref.settings, last_barrier_iteration_callback, &last_iter),
+              CUOPT_SUCCESS);
+    ASSERT_EQ(solve_status(ref, &optimal), CUOPT_TERMINATION_STATUS_OPTIMAL);
+  }
+  ASSERT_GE(last_iter, 4);
+  interrupt_lp_t lp;
+  make_transport_lp(lp);
+  interrupt_trigger_t trigger;
+  trigger.at_barrier_iteration = last_iter - 1;
+  ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_METHOD, CUOPT_METHOD_BARRIER),
+            CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_CROSSOVER, 0), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetInterruptFlag(lp.settings, &trigger.flag), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetLogCallback(lp.settings, interrupt_trigger_callback, &trigger), CUOPT_SUCCESS);
+  double objective = 0.0;
+  EXPECT_EQ(solve_status(lp, &objective), CUOPT_TERMINATION_STATUS_INTERRUPTED);
+  EXPECT_TRUE(trigger.fired);
+  EXPECT_NEAR(objective, optimal, 1e-3 * std::max(1.0, std::abs(optimal)));
+}
+
+// Raised when crossover starts: INTERRUPTED, with the barrier point crossover started from
+// (objective at the barrier tolerance of the optimum).
+TEST(c_api, interrupt_flag_in_crossover)
+{
+  double optimal = 0.0;
+  {
+    interrupt_lp_t ref;
+    make_transport_lp(ref);
+    ASSERT_EQ(cuOptSetIntegerParameter(ref.settings, CUOPT_METHOD, CUOPT_METHOD_BARRIER),
+              CUOPT_SUCCESS);
+    ASSERT_EQ(solve_status(ref, &optimal), CUOPT_TERMINATION_STATUS_OPTIMAL);
+  }
+  interrupt_lp_t lp;
+  make_transport_lp(lp);
+  interrupt_trigger_t trigger;
+  trigger.at_line = "Starting crossover";
+  ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_METHOD, CUOPT_METHOD_BARRIER),
+            CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_CROSSOVER, 1), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetInterruptFlag(lp.settings, &trigger.flag), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetLogCallback(lp.settings, interrupt_trigger_callback, &trigger), CUOPT_SUCCESS);
+  double objective = 0.0;
+  EXPECT_EQ(solve_status(lp, &objective), CUOPT_TERMINATION_STATUS_INTERRUPTED);
+  EXPECT_TRUE(trigger.fired);
+  EXPECT_NEAR(objective, optimal, 1e-5 * std::max(1.0, std::abs(optimal)));
+}
+
+// Regression for the halt refactor: the time limit still stops crossover with TIME_LIMIT (a
+// callback holds crossover's first line past the limit), with no interrupt flag registered.
+TEST(c_api, crossover_time_limit_still_honoured)
+{
+  interrupt_lp_t lp;
+  make_transport_lp(lp);
+  interrupt_trigger_t trigger;
+  trigger.at_line               = "Starting crossover";
+  trigger.sleep_on_line_seconds = 4.0;
+  ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_METHOD, CUOPT_METHOD_BARRIER),
+            CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetIntegerParameter(lp.settings, CUOPT_CROSSOVER, 1), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetFloatParameter(lp.settings, CUOPT_TIME_LIMIT, 3.0), CUOPT_SUCCESS);
+  ASSERT_EQ(cuOptSetLogCallback(lp.settings, interrupt_trigger_callback, &trigger), CUOPT_SUCCESS);
+  const cuopt_int_t status = solve_status(lp);
+  if (!trigger.fired) { GTEST_SKIP() << "barrier did not reach crossover within the limit"; }
+  EXPECT_EQ(status, CUOPT_TERMINATION_STATUS_TIME_LIMIT);
 }

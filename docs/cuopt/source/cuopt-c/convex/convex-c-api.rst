@@ -22,6 +22,7 @@ Version Information
 You may use the following function to get the version of the cuOpt library
 
 .. doxygenfunction:: cuOptGetVersion
+.. doxygenfunction:: cuOptGetForkRevision
 
 Status Codes
 ------------
@@ -207,6 +208,9 @@ These constants are used as parameter names in the :c:func:`cuOptSetParameter`, 
 .. doxygendefine:: CUOPT_PRIMAL_SIMPLEX_PRICING
 .. doxygendefine:: CUOPT_DUAL_SIMPLEX_INITIAL_PERTURBATION
 .. doxygendefine:: CUOPT_DUAL_SIMPLEX_REMOVE_PERTURBATION
+.. doxygendefine:: CUOPT_SIMPLEX_FACTOR_BACKEND
+.. doxygendefine:: CUOPT_CROSSOVER_BACKEND
+.. doxygendefine:: CUOPT_CROSSOVER_CLEANUP
 .. doxygendefine:: CUOPT_PER_CONSTRAINT_RESIDUAL
 .. doxygendefine:: CUOPT_SAVE_BEST_PRIMAL_SO_FAR
 .. doxygendefine:: CUOPT_FIRST_PRIMAL_FEASIBLE
@@ -223,6 +227,10 @@ These constants are used as parameter names in the :c:func:`cuOptSetParameter`, 
 .. doxygendefine:: CUOPT_BARRIER_DUAL_INITIAL_POINT
 .. doxygendefine:: CUOPT_BARRIER_ITERATIVE_REFINEMENT
 .. doxygendefine:: CUOPT_BARRIER_STEP_SCALE
+.. doxygendefine:: CUOPT_BARRIER_FEASIBILITY_TOLERANCE
+.. doxygendefine:: CUOPT_BARRIER_COMPLEMENTARITY_TOLERANCE
+.. doxygendefine:: CUOPT_BARRIER_OBJECTIVE_GAP_TOLERANCE
+.. doxygendefine:: CUOPT_BARRIER_ADAT_DIAGONAL_SHIFT
 .. doxygendefine:: CUOPT_BARRIER_ADAPTIVE_REGULARIZATION
 .. doxygendefine:: CUOPT_BARRIER_PRESOLVE_BOUND_FREE_VARIABLES
 .. doxygendefine:: CUOPT_BARRIER_PRIMAL_REGULARIZATION

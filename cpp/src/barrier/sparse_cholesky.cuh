@@ -8,6 +8,7 @@
 
 #include <barrier/device_sparse_matrix.cuh>
 #include <linear_algebra/dense_vector.hpp>
+#include <utilities/user_interrupt.hpp>
 
 #include <dual_simplex/simplex_solver_settings.hpp>
 #include <linear_algebra/sparse_matrix.hpp>
@@ -18,10 +19,14 @@
 
 #include <cuda/stream>
 #include <raft/core/nvtx.hpp>
+#include <raft/util/cudart_utils.hpp>
+#include <rmm/error.hpp>
 
 #include "cudss.h"
 
 #include <dlfcn.h>
+
+#include <string>
 
 namespace cuopt::mathematical_optimization::barrier {
 
@@ -66,24 +71,28 @@ class sparse_cholesky_base_t {
   do {                     \
   } while (0)
 
+// The failed call leaves its error pending, and the next CUDA call of the thread would report it.
 #define CUDA_CALL_AND_CHECK(call, msg)                                                 \
   do {                                                                                 \
     cuda_error = call;                                                                 \
     if (cuda_error != cudaSuccess) {                                                   \
+      cudaGetLastError();                                                              \
       printf("FAILED: CUDA API returned error = %d, details: " #msg "\n", cuda_error); \
       CUDSS_EXAMPLE_FREE;                                                              \
       return -1;                                                                       \
     }                                                                                  \
   } while (0);
 
-#define CUDA_CALL_AND_CHECK_EXIT(call, msg)                                            \
-  do {                                                                                 \
-    cuda_error = call;                                                                 \
-    if (cuda_error != cudaSuccess) {                                                   \
-      printf("FAILED: CUDA API returned error = %d, details: " #msg "\n", cuda_error); \
-      CUDSS_EXAMPLE_FREE;                                                              \
-      exit(-1);                                                                        \
-    }                                                                                  \
+// These two are for places that cannot return an error: the barrier turns the exception into a
+// status. Ending the process, as the examples of cuDSS do, would end the caller's program too.
+#define CUDA_CALL_AND_CHECK_THROW(call, msg)                                            \
+  do {                                                                                  \
+    cuda_error = call;                                                                  \
+    if (cuda_error != cudaSuccess) { cudaGetLastError(); }                              \
+    if (cuda_error == cudaErrorMemoryAllocation) { throw rmm::out_of_memory(msg); }     \
+    if (cuda_error != cudaSuccess) {                                                    \
+      throw raft::cuda_error(std::string(msg) + ": " + cudaGetErrorString(cuda_error)); \
+    }                                                                                   \
   } while (0);
 
 #define CUDSS_CALL_AND_CHECK(call, status, msg)                      \
@@ -99,35 +108,38 @@ class sparse_cholesky_base_t {
     }                                                                \
   } while (0);
 
-#define CUDSS_CALL_AND_CHECK_EXIT(call, status, msg)                 \
-  do {                                                               \
-    status = call;                                                   \
-    if (status != CUDSS_STATUS_SUCCESS) {                            \
-      printf(                                                        \
-        "FAILED: CUDSS call ended unsuccessfully with status = %d, " \
-        "details: " #msg "\n",                                       \
-        status);                                                     \
-      CUDSS_EXAMPLE_FREE;                                            \
-      exit(-2);                                                      \
-    }                                                                \
+#define CUDSS_CALL_AND_CHECK_THROW(call, status, msg)                           \
+  do {                                                                          \
+    status = call;                                                              \
+    if (status == CUDSS_STATUS_ALLOC_FAILED) { throw rmm::out_of_memory(msg); } \
+    if (status != CUDSS_STATUS_SUCCESS) {                                       \
+      throw raft::cuda_error(std::string(msg) + ": cuDSS status " +             \
+                             std::to_string(static_cast<int>(status)));         \
+    }                                                                           \
   } while (0);
 
 // RMM pool fragmentation makes the workspace size smaller than the actual free space on the GPU
 // Use cudaMallocAsync instead of the RMM pool until we reduce our memory footprint/fragmentation.
 // TODO: Still use RMM for smaller problems to benefit from their allocation optimizations.
+// Both are called from inside cuDSS, which has a C interface: they return the error and never
+// throw.
 template <typename mem_pool_t>
 int cudss_device_alloc(void* ctx, void** ptr, size_t size, cudaStream_t stream)
 {
-  int status = cudaMallocAsync(ptr, size, stream);
-  if (status != cudaSuccess) { throw raft::cuda_error("Cuda error in cudss_device_alloc"); }
+  const cudaError_t status = cudaMallocAsync(ptr, size, stream);
+  if (status != cudaSuccess) {
+    *ptr = nullptr;
+    // Reported through the return value: it must not reach the next CUDA call as a pending error
+    cudaGetLastError();
+  }
   return status;
 }
 
 template <typename mem_pool_t>
 int cudss_device_dealloc(void* ctx, void* ptr, size_t size, cudaStream_t stream)
 {
-  int status = cudaFreeAsync(ptr, stream);
-  if (status != cudaSuccess) { throw raft::cuda_error("Cuda error in cudss_device_dealloc"); }
+  const cudaError_t status = cudaFreeAsync(ptr, stream);
+  if (status != cudaSuccess) { cudaGetLastError(); }
   return status;
 }
 
@@ -267,14 +279,14 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
 
     auto cudss_device_idx   = handle_ptr_->get_device();
     auto cudss_device_count = 1;
-    CUDSS_CALL_AND_CHECK_EXIT(
+    CUDSS_CALL_AND_CHECK_THROW(
       cudssCreateMg(&handle, cudss_device_count, &cudss_device_idx), status, "cudssCreateMg");
-    CUDSS_CALL_AND_CHECK_EXIT(cudssSetStream(handle, stream), status, "cudaStreamCreate");
+    CUDSS_CALL_AND_CHECK_THROW(cudssSetStream(handle, stream), status, "cudaStreamCreate");
     mem_handler.ctx          = reinterpret_cast<void*>(handle_ptr_->get_workspace_resource());
     mem_handler.device_alloc = cudss_device_alloc<void>;
     mem_handler.device_free  = cudss_device_dealloc<void>;
 
-    CUDSS_CALL_AND_CHECK_EXIT(
+    CUDSS_CALL_AND_CHECK_THROW(
       cudssSetDeviceMemHandler(handle, &mem_handler), status, "cudssSetDeviceMemHandler");
 
     const char* cudss_mt_lib_file = nullptr;
@@ -308,34 +320,34 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
       }
     }
 
-    CUDSS_CALL_AND_CHECK_EXIT(cudssConfigCreate(&solverConfig), status, "cudssConfigCreate");
-    CUDSS_CALL_AND_CHECK_EXIT(cudssDataCreate(handle, &solverData), status, "cudssDataCreate");
+    CUDSS_CALL_AND_CHECK_THROW(cudssConfigCreate(&solverConfig), status, "cudssConfigCreate");
+    CUDSS_CALL_AND_CHECK_THROW(cudssDataCreate(handle, &solverData), status, "cudssDataCreate");
 
-    CUDSS_CALL_AND_CHECK_EXIT(
+    CUDSS_CALL_AND_CHECK_THROW(
       cudssConfigSet(solverConfig, CUDSS_CONFIG_DEVICE_INDICES, &cudss_device_idx, sizeof(int)),
       status,
       "cudssConfigSet for device indices");
 
-    CUDSS_CALL_AND_CHECK_EXIT(
+    CUDSS_CALL_AND_CHECK_THROW(
       cudssConfigSet(solverConfig, CUDSS_CONFIG_DEVICE_COUNT, &cudss_device_count, sizeof(int)),
       status,
       "cudssConfigSet for device count");
 
-#if CUDSS_VERSION_MAJOR >= 0 && CUDSS_VERSION_MINOR >= 7
+#if CUDSS_VERSION_MAJOR > 0 || (CUDSS_VERSION_MAJOR == 0 && CUDSS_VERSION_MINOR >= 7)
     if (settings_.concurrent_halt != nullptr) {
-      CUDSS_CALL_AND_CHECK_EXIT(cudssDataSet(handle,
-                                             solverData,
-                                             CUDSS_DATA_USER_HOST_INTERRUPT,
-                                             (void*)settings_.concurrent_halt,
-                                             sizeof(int)),
-                                status,
-                                "cudssDataSet for interrupt");
+      CUDSS_CALL_AND_CHECK_THROW(cudssDataSet(handle,
+                                              solverData,
+                                              CUDSS_DATA_USER_HOST_INTERRUPT,
+                                              (void*)settings_.concurrent_halt,
+                                              sizeof(int)),
+                                 status,
+                                 "cudssDataSet for interrupt");
     }
 
     if (settings_.cudss_deterministic) {
       settings_.log.printf("cuDSS solve mode            : deterministic\n");
       int32_t deterministic = 1;
-      CUDSS_CALL_AND_CHECK_EXIT(
+      CUDSS_CALL_AND_CHECK_THROW(
         cudssConfigSet(
           solverConfig, CUDSS_CONFIG_DETERMINISTIC_MODE, &deterministic, sizeof(int32_t)),
         status,
@@ -345,20 +357,24 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
 
 #if USE_ITERATIVE_REFINEMENT
     int32_t ir_n_steps = 2;
-    CUDSS_CALL_AND_CHECK_EXIT(
+    CUDSS_CALL_AND_CHECK_THROW(
       cudssConfigSet(solverConfig, CUDSS_CONFIG_IR_N_STEPS, &ir_n_steps, sizeof(int32_t)),
       status,
       "cudssConfigSet for ir n steps");
 #endif
 
-#if USE_MATCHING
-    settings_.log.printf("Using matching\n");
-    int32_t use_matching = 1;
-    CUDSS_CALL_AND_CHECK_EXIT(
-      cudssConfigSet(solverConfig, CUDSS_CONFIG_USE_MATCHING, &use_matching, sizeof(int32_t)),
+    // cuDSS 1.0 chooses matching and pivoting automatically; turn matching off and use diagonal
+    // pivoting.
+    cudssMatchingAlg_t matching_alg = CUDSS_MATCHING_ALG_NONE;
+    CUDSS_CALL_AND_CHECK_THROW(
+      cudssConfigSet(solverConfig, CUDSS_CONFIG_MATCHING_ALG, &matching_alg, sizeof(matching_alg)),
       status,
-      "cudssConfigSet for use matching");
-#endif
+      "cudssConfigSet for matching alg");
+    cudssPivotType_t pivot_type = CUDSS_PIVOT_DIAGONAL;
+    CUDSS_CALL_AND_CHECK_THROW(
+      cudssConfigSet(solverConfig, CUDSS_CONFIG_PIVOT_TYPE, &pivot_type, sizeof(pivot_type)),
+      status,
+      "cudssConfigSet for pivot type");
 
     // Device pointers
     csr_offset_d  = nullptr;
@@ -366,28 +382,28 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
     csr_values_d  = nullptr;
     x_values_d    = nullptr;
     b_values_d    = nullptr;
-    CUDA_CALL_AND_CHECK_EXIT(cudaMallocAsync(&x_values_d, n * sizeof(f_t), stream),
-                             "cudaMalloc for x_values");
-    CUDA_CALL_AND_CHECK_EXIT(cudaMallocAsync(&b_values_d, n * sizeof(f_t), stream),
-                             "cudaMalloc for b_values");
+    CUDA_CALL_AND_CHECK_THROW(cudaMallocAsync(&x_values_d, n * sizeof(f_t), stream),
+                              "cudaMalloc for x_values");
+    CUDA_CALL_AND_CHECK_THROW(cudaMallocAsync(&b_values_d, n * sizeof(f_t), stream),
+                              "cudaMalloc for b_values");
 
     i_t ldb = n;
     i_t ldx = n;
 #if CUDSS_VERSION_MAJOR > 0 || (CUDSS_VERSION_MAJOR == 0 && CUDSS_VERSION_MINOR >= 8)
-    CUDSS_CALL_AND_CHECK_EXIT(
+    CUDSS_CALL_AND_CHECK_THROW(
       cudssMatrixCreateDn(&cudss_b, n, 1, ldb, b_values_d, CUDSS_R_64F, CUDSS_LAYOUT_COL_MAJOR),
       status,
       "cudssMatrixCreateDn for b");
-    CUDSS_CALL_AND_CHECK_EXIT(
+    CUDSS_CALL_AND_CHECK_THROW(
       cudssMatrixCreateDn(&cudss_x, n, 1, ldx, x_values_d, CUDSS_R_64F, CUDSS_LAYOUT_COL_MAJOR),
       status,
       "cudssMatrixCreateDn for x");
 #else
-    CUDSS_CALL_AND_CHECK_EXIT(
+    CUDSS_CALL_AND_CHECK_THROW(
       cudssMatrixCreateDn(&cudss_b, n, 1, ldb, b_values_d, CUDA_R_64F, CUDSS_LAYOUT_COL_MAJOR),
       status,
       "cudssMatrixCreateDn for b");
-    CUDSS_CALL_AND_CHECK_EXIT(
+    CUDSS_CALL_AND_CHECK_THROW(
       cudssMatrixCreateDn(&cudss_x, n, 1, ldx, x_values_d, CUDA_R_64F, CUDSS_LAYOUT_COL_MAJOR),
       status,
       "cudssMatrixCreateDn for x");
@@ -395,19 +411,24 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
     handle_ptr_->get_stream().sync();
   }
 
+  // After a device error every call here fails too. Neither an exception nor an exit may leave a
+  // destructor; the first error has been reported by then.
   ~sparse_cholesky_cudss_t() override
   {
+    const char* failed_call = nullptr;
+    auto note               = [&failed_call](bool success, const char* call) {
+      if (!success && failed_call == nullptr) { failed_call = call; }
+    };
+    auto note_cudss = [&note](cudssStatus_t result, const char* call) {
+      note(result == CUDSS_STATUS_SUCCESS, call);
+    };
     // Destroy cuDSS objects before freeing the device buffers they reference.
-    if (A_created) {
-      CUDSS_CALL_AND_CHECK_EXIT(cudssMatrixDestroy(A), status, "cudssMatrixDestroy for A");
-    }
-    CUDSS_CALL_AND_CHECK_EXIT(
-      cudssMatrixDestroy(cudss_x), status, "cudssMatrixDestroy for cudss_x");
-    CUDSS_CALL_AND_CHECK_EXIT(
-      cudssMatrixDestroy(cudss_b), status, "cudssMatrixDestroy for cudss_b");
-    CUDSS_CALL_AND_CHECK_EXIT(cudssDataDestroy(handle, solverData), status, "cudssDataDestroy");
-    CUDSS_CALL_AND_CHECK_EXIT(cudssConfigDestroy(solverConfig), status, "cudssConfigDestroy");
-    CUDSS_CALL_AND_CHECK_EXIT(cudssDestroy(handle), status, "cudssDestroy");
+    if (A_created) { note_cudss(cudssMatrixDestroy(A), "cudssMatrixDestroy for A"); }
+    note_cudss(cudssMatrixDestroy(cudss_x), "cudssMatrixDestroy for x");
+    note_cudss(cudssMatrixDestroy(cudss_b), "cudssMatrixDestroy for b");
+    note_cudss(cudssDataDestroy(handle, solverData), "cudssDataDestroy");
+    note_cudss(cudssConfigDestroy(solverConfig), "cudssConfigDestroy");
+    note_cudss(cudssDestroy(handle), "cudssDestroy");
 
     // Free the device buffers now that cuDSS no longer references them.
     cudaFreeAsync(csr_values_d, stream);
@@ -416,19 +437,24 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
     cudaFreeAsync(x_values_d, stream);
     cudaFreeAsync(b_values_d, stream);
 
-    CUDA_CALL_AND_CHECK_EXIT(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+    note(cudaStreamSynchronize(stream) == cudaSuccess, "cudaStreamSynchronize");
 #if CUDART_VERSION >= 13000
     if (settings_.concurrent_halt != nullptr && settings_.num_gpus == 1) {
       auto cuStreamDestroy_func = cuopt::get_driver_entry_point("cuStreamDestroy");
-      CU_CHECK(reinterpret_cast<decltype(::cuStreamDestroy)*>(cuStreamDestroy_func)(stream),
-               reinterpret_cast<decltype(::cuGetErrorString)*>(cuGetErrorString_func));
+      note(reinterpret_cast<decltype(::cuStreamDestroy)*>(cuStreamDestroy_func)(stream) ==
+             CUDA_SUCCESS,
+           "cuStreamDestroy");
       auto cuGreenCtxDestroy_func = cuopt::get_driver_entry_point("cuGreenCtxDestroy");
-      CU_CHECK(
-        reinterpret_cast<decltype(::cuGreenCtxDestroy)*>(cuGreenCtxDestroy_func)(barrier_green_ctx),
-        reinterpret_cast<decltype(::cuGetErrorString)*>(cuGetErrorString_func));
-      handle_ptr_->get_stream().sync();
+      note(reinterpret_cast<decltype(::cuGreenCtxDestroy)*>(cuGreenCtxDestroy_func)(
+             barrier_green_ctx) == CUDA_SUCCESS,
+           "cuGreenCtxDestroy");
+      note(cudaStreamSynchronize(handle_ptr_->get_stream().get()) == cudaSuccess,
+           "cudaStreamSynchronize of the solver");
     }
 #endif
+    if (failed_call != nullptr) {
+      settings_.log.printf("cuDSS could not be released cleanly: %s failed\n", failed_call);
+    }
   }
 
   i_t analyze(device_csr_matrix_t<i_t, f_t>& Arow) override
@@ -458,14 +484,14 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
       // Tell cuDSS to use AMD
 #if CUDSS_VERSION_MAJOR > 0 || (CUDSS_VERSION_MAJOR == 0 && CUDSS_VERSION_MINOR >= 8)
       cudssReorderingAlg_t reorder_alg = CUDSS_REORDERING_ALG_AMD;
-      CUDSS_CALL_AND_CHECK_EXIT(
+      CUDSS_CALL_AND_CHECK_THROW(
         cudssConfigSet(
           solverConfig, CUDSS_CONFIG_REORDERING_ALG, &reorder_alg, sizeof(cudssReorderingAlg_t)),
         status,
         "cudssConfigSet for reordering alg");
 #else
       cudssAlgType_t reorder_alg = CUDSS_ALG_3;
-      CUDSS_CALL_AND_CHECK_EXIT(
+      CUDSS_CALL_AND_CHECK_THROW(
         cudssConfigSet(
           solverConfig, CUDSS_CONFIG_REORDERING_ALG, &reorder_alg, sizeof(cudssAlgType_t)),
         status,
@@ -525,9 +551,8 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
 
     {
       raft::common::nvtx::range fun_scope("Barrier: cuDSS Analyze : CUDSS_PHASE_ANALYSIS");
-      status =
-        cudssExecute(handle, CUDSS_PHASE_REORDERING, solverConfig, solverData, A, cudss_x, cudss_b);
-      if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
+      status = execute(CUDSS_PHASE_REORDERING);
+      if (cuopt::halt_requested(settings_)) {
         RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
         handle_ptr_->get_stream().sync();
         return CONCURRENT_HALT_RETURN;
@@ -543,9 +568,8 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
       settings_.log.printf("Reordering time             : %.2fs\n", reordering_time);
       start_symbolic_factor = tic();
 
-      status = cudssExecute(
-        handle, CUDSS_PHASE_SYMBOLIC_FACTORIZATION, solverConfig, solverData, A, cudss_x, cudss_b);
-      if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
+      status = execute(CUDSS_PHASE_SYMBOLIC_FACTORIZATION);
+      if (cuopt::halt_requested(settings_)) {
         RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
         handle_ptr_->get_stream().sync();
         return CONCURRENT_HALT_RETURN;
@@ -612,9 +636,8 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
       cudssMatrixSetValues(A, Arow.x.data()), status, "cudssMatrixSetValues for A");
 
     f_t start_numeric = tic();
-    status            = cudssExecute(
-      handle, CUDSS_PHASE_FACTORIZATION, solverConfig, solverData, A, cudss_x, cudss_b);
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
+    status            = execute(CUDSS_PHASE_FACTORIZATION);
+    if (cuopt::halt_requested(settings_)) {
       RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
       handle_ptr_->get_stream().sync();
       return CONCURRENT_HALT_RETURN;
@@ -632,7 +655,7 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
 #endif
 
     f_t numeric_time = toc(start_numeric);
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
+    if (cuopt::halt_requested(settings_)) {
       RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
       handle_ptr_->get_stream().sync();
       return CONCURRENT_HALT_RETURN;
@@ -753,13 +776,10 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
     A_created = true;
 
     // Perform symbolic analysis
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
-      return CONCURRENT_HALT_RETURN;
-    }
+    if (cuopt::halt_requested(settings_)) { return CONCURRENT_HALT_RETURN; }
     f_t start_analysis = tic();
-    status =
-      cudssExecute(handle, CUDSS_PHASE_REORDERING, solverConfig, solverData, A, cudss_x, cudss_b);
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
+    status             = execute(CUDSS_PHASE_REORDERING);
+    if (cuopt::halt_requested(settings_)) {
       RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
       handle_ptr_->get_stream().sync();
       return CONCURRENT_HALT_RETURN;
@@ -776,16 +796,14 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
 
     f_t start_symbolic = tic();
 
-    CUDSS_CALL_AND_CHECK(
-      cudssExecute(
-        handle, CUDSS_PHASE_SYMBOLIC_FACTORIZATION, solverConfig, solverData, A, cudss_x, cudss_b),
-      status,
-      "cudssExecute for symbolic factorization");
+    CUDSS_CALL_AND_CHECK(execute(CUDSS_PHASE_SYMBOLIC_FACTORIZATION),
+                         status,
+                         "cudssExecute for symbolic factorization");
 
     f_t symbolic_time = toc(start_symbolic);
     f_t analysis_time = toc(start_analysis);
     settings_.log.printf("Symbolic factorization time : %.2fs\n", symbolic_time);
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
+    if (cuopt::halt_requested(settings_)) {
       RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
       handle_ptr_->get_stream().sync();
       return CONCURRENT_HALT_RETURN;
@@ -830,13 +848,10 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
 
     f_t start_numeric = tic();
     CUDSS_CALL_AND_CHECK(
-      cudssExecute(
-        handle, CUDSS_PHASE_FACTORIZATION, solverConfig, solverData, A, cudss_x, cudss_b),
-      status,
-      "cudssExecute for factorization");
+      execute(CUDSS_PHASE_FACTORIZATION), status, "cudssExecute for factorization");
 
     f_t numeric_time = toc(start_numeric);
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
+    if (cuopt::halt_requested(settings_)) {
       RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
       handle_ptr_->get_stream().sync();
       return CONCURRENT_HALT_RETURN;
@@ -904,8 +919,8 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
     CUDSS_CALL_AND_CHECK(
       cudssMatrixSetValues(cudss_x, x.data()), status, "cudssMatrixSetValues for x");
 
-    status = cudssExecute(handle, CUDSS_PHASE_SOLVE, solverConfig, solverData, A, cudss_x, cudss_b);
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
+    status = execute(CUDSS_PHASE_SOLVE);
+    if (cuopt::halt_requested(settings_)) {
       RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
       handle_ptr_->get_stream().sync();
       return CONCURRENT_HALT_RETURN;
@@ -944,6 +959,17 @@ class sparse_cholesky_cudss_t : public sparse_cholesky_base_t<i_t, f_t> {
   }
 
  private:
+  // Out of memory is not a numerical failure: a second attempt would not help
+  cudssStatus_t execute(cudssPhase_t phase)
+  {
+    const cudssStatus_t result =
+      cudssExecute(handle, phase, solverConfig, solverData, A, cudss_x, cudss_b);
+    if (result == CUDSS_STATUS_ALLOC_FAILED) {
+      throw rmm::out_of_memory("cuDSS could not allocate GPU memory");
+    }
+    return result;
+  }
+
   raft::handle_t const* handle_ptr_;
   i_t n;
   i_t nnz;

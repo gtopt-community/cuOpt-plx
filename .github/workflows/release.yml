@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+# A pushed version tag becomes a GitHub release (source only), after a
+# check that the tag and the version in the sources agree.
+name: release
+
+on:
+  push:
+    tags: ["gtopt-*-plx.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the tag is the version in the sources
+        run: |
+          version=${TAG#gtopt-}
+          # VERSION is 26.10.01, the tag says 26.10.1
+          test "$(sed "s/\.0\([0-9]\)/.\1/g" VERSION)" = "${version%-plx.*}"
+          grep -q "\*revision = ${TAG##*plx.};" cpp/src/pdlp/cuopt_c.cpp
+      - name: release
+        run: |
+          n=${TAG##*plx.}
+          tail -n +2 "RELEASE-NOTES-plx.$n.md" > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" -R "$REPO" --verify-tag \
+            --title "cuOpt-plx $(cat VERSION), revision $n" \
+            --notes-file "$RUNNER_TEMP/notes.md"

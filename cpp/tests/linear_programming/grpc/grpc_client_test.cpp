@@ -2162,7 +2162,7 @@ TEST(MapperRoundtrip, MIPSettingsAllFields)
   orig.heuristic_params.presolve_max_rounds                = 12;     // default -1
   orig.heuristic_params.papilo_probing_max_badgesize       = 64;     // default -1
   orig.heuristic_params.root_lp_time_ratio                 = 0.25;   // default 0.1
-  orig.heuristic_params.root_lp_max_time                   = 7.5;    // default 15.0
+  orig.heuristic_params.root_lp_max_time                   = 7.5;    // default -1
   orig.heuristic_params.rins_time_limit                    = 4.0;    // default 3.0
   orig.heuristic_params.rins_max_time_limit                = 25.0;   // default 20.0
   orig.heuristic_params.rins_fix_rate                      = 0.75;   // default 0.5
@@ -2742,8 +2742,11 @@ TEST(MapperRoundtrip, ParameterMapRejectsOutOfRangeValue)
 // Path values are replaced with "" and a non-path parameter in the same map still applies.
 TEST(MapperRoundtrip, ParameterMapBlanksFilePathParameters)
 {
-  const char* const names[] = {
-    CUOPT_LOG_FILE, CUOPT_SOLUTION_FILE, CUOPT_USER_PROBLEM_FILE, CUOPT_PRESOLVE_FILE};
+  const char* const names[] = {CUOPT_LOG_FILE,
+                               CUOPT_SOLUTION_FILE,
+                               CUOPT_USER_PROBLEM_FILE,
+                               CUOPT_PRESOLVE_FILE,
+                               CUOPT_CROSSOVER_HIGHS_LIBRARY};
 
   cuopt::remote::PDLPSolverSettings pb;
   (*pb.mutable_parameters())[CUOPT_TIME_LIMIT] = "1.5";
@@ -2765,6 +2768,8 @@ TEST(MapperRoundtrip, ParameterMapBlanksFilePathParameters)
   EXPECT_EQ(mip.user_problem_file, "");
   EXPECT_EQ(lp.presolve_file, "");
   EXPECT_EQ(mip.presolve_file, "");
+  EXPECT_EQ(lp.crossover_highs_library, "");
+  EXPECT_EQ(mip.crossover_highs_library, "");
 }
 
 TEST(MapperRoundtrip, ParameterMapRejectsTooManyEntries)

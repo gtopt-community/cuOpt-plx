@@ -7,15 +7,35 @@
 
 #pragma once
 
+#include <dual_simplex/gtlu_basis_factor.hpp>
 #include <dual_simplex/initial_basis.hpp>
 #include <dual_simplex/simplex_solver_settings.hpp>
 #include <linear_algebra/sparse_matrix.hpp>
 #include <linear_algebra/sparse_vector.hpp>
 #include <math_optimization/types.hpp>
 
+#include <cstdint>
 #include <numeric>
+#include <stdexcept>
 
 namespace cuopt::mathematical_optimization::simplex {
+
+// Cumulative LU work of one basis_update_mpf_t (across refactors, so the
+// dual simplex / crossover logs can compare factor backends). Times are
+// host wall seconds; growth is the gtlu update-growth ratio of the last
+// factorization (0 for cuOpt's own LU).
+struct lu_factor_metrics_t {
+  int64_t factors    = 0;
+  int64_t updates    = 0;
+  int64_t ftrans     = 0;
+  int64_t btrans     = 0;
+  int64_t lu_nnz     = 0;
+  double factor_time = 0.0;
+  double ftran_time  = 0.0;
+  double btran_time  = 0.0;
+  double update_time = 0.0;
+  double growth      = 0.0;
+};
 
 // Forrest-Tomlin update to the LU factorization of a basis matrix B
 template <typename i_t, typename f_t>
@@ -266,6 +286,7 @@ class basis_update_mpf_t {
     row_permutation_ = p;
     inverse_permutation(row_permutation_, inverse_row_permutation_);
     work_estimate_ += 4 * p.size();
+    gtlu_.set_active(false);  // the factors given are cuOpt's own
     clear();
     compute_transposes();
     reset_stats();
@@ -274,6 +295,7 @@ class basis_update_mpf_t {
 
   i_t reset()
   {
+    require_native("reset");
     clear();
     compute_transposes();
     reset_stats();
@@ -291,6 +313,7 @@ class basis_update_mpf_t {
     x_workspace_.resize(n, 0.0);
     U0_transpose_.resize(1, 1, 1);
     L0_transpose_.resize(1, 1, 1);
+    gtlu_.set_active(false);
     clear();
     reset_stats();
   }
@@ -335,6 +358,12 @@ class basis_update_mpf_t {
   // Solve for x such that L*x = y
   i_t l_solve(sparse_vector_t<i_t, f_t>& rhs) const;
 
+  // Prepares a column of A for update(leaving_index) when the BTRAN of the
+  // leaving row was already computed (crossover dual push): with cuOpt's LU
+  // computes utilde = L^-1 P rhs; with gtlu runs the spike-saving FTRAN.
+  i_t l_solve_for_update(const sparse_vector_t<i_t, f_t>& rhs,
+                         sparse_vector_t<i_t, f_t>& utilde) const;
+
   // Solve for x such that L'*x = y
   i_t l_transpose_solve(std::vector<f_t>& rhs) const;
 
@@ -374,8 +403,45 @@ class basis_update_mpf_t {
 
   i_t num_updates() const { return num_updates_; }
 
-  const std::vector<i_t>& row_permutation() const { return row_permutation_; }
-  const std::vector<i_t>& inverse_row_permutation() const { return inverse_row_permutation_; }
+  const std::vector<i_t>& row_permutation() const
+  {
+    require_native("row_permutation");
+    return row_permutation_;
+  }
+  const std::vector<i_t>& inverse_row_permutation() const
+  {
+    require_native("inverse_row_permutation");
+    return inverse_row_permutation_;
+  }
+
+  // The current factors are gtlu's (simplex_factor_backend = 1): B is
+  // unpermuted (basis position k = slot k), and only b_solve,
+  // b_transpose_solve, update and refactor_basis are available; the
+  // L / U level methods of cuOpt's own LU throw.
+  bool gtlu_active() const { return gtlu_.active(); }
+  // gtlu refactor clock: the growth work of the updates since the factor
+  // has reached w times the factor's work (w > 0).
+  bool gtlu_refactor_due(double w) const
+  {
+    return gtlu_.active() && w > 0 && gtlu_->growth_work_since_factor() >= w * gtlu_->factor_work();
+  }
+  std::string gtlu_stats() const
+  {
+    return gtlu_.active() ? gtlu_->stats_string() : std::string("gtlu: inactive");
+  }
+
+  lu_factor_metrics_t lu_metrics() const
+  {
+    lu_factor_metrics_t m = metrics_;
+    if (gtlu_.active()) {
+      m.lu_nnz = gtlu_->lu_nnz();
+      m.growth = gtlu_->growth();
+    } else if (L0_.n > 0) {
+      m.lu_nnz = static_cast<int64_t>(L0_.col_start[L0_.n]) +
+                 static_cast<int64_t>(U0_.col_start[U0_.n]) + L0_.m;
+    }
+    return m;
+  }
 
   void compute_transposes()
   {
@@ -386,7 +452,10 @@ class basis_update_mpf_t {
 
   void multiply_lu(csc_matrix_t<i_t, f_t>& out) const;
 
-  // Compute L*U = A(p, basic_list). Report the number of deficient columns repaired.
+  // Compute B = A(:, basic_list) with the configured factor backend. Report
+  // the number of deficient columns repaired. When superbasic_list is given
+  // (crossover), displaced columns go back to it / nonbasic_list so that
+  // nonbasic_list.size() + superbasic_list.size() == n - m is preserved.
   int refactor_basis(const csc_matrix_t<i_t, f_t>& A,
                      const simplex_solver_settings_t<i_t, f_t>& settings,
                      const std::vector<f_t>& lower,
@@ -395,7 +464,8 @@ class basis_update_mpf_t {
                      std::vector<i_t>& basic_list,
                      std::vector<i_t>& nonbasic_list,
                      std::vector<variable_status_t>& vstatus,
-                     i_t& deficient_repaired);
+                     i_t& deficient_repaired,
+                     std::vector<i_t>* superbasic_list = nullptr);
 
   void set_refactor_frequency(i_t new_frequency) { refactor_frequency_ = new_frequency; }
 
@@ -403,6 +473,25 @@ class basis_update_mpf_t {
   void clear_work_estimate() { work_estimate_ = 0.0; }
 
  private:
+  void require_native(const char* what) const
+  {
+    if (gtlu_.active()) {
+      throw std::logic_error(std::string("basis_update_mpf_t::") + what +
+                             " is not available with the gtlu factor backend");
+    }
+  }
+  // refactor_basis with gtlu; returns gtlu_fallback when gtlu failed for a
+  // reason other than a singular basis (cuOpt's own LU then factors)
+  static constexpr int gtlu_fallback = -1000;
+  int refactor_basis_gtlu(const csc_matrix_t<i_t, f_t>& A,
+                          const simplex_solver_settings_t<i_t, f_t>& settings,
+                          const std::vector<f_t>& lower,
+                          const std::vector<f_t>& upper,
+                          std::vector<i_t>& basic_list,
+                          std::vector<i_t>& nonbasic_list,
+                          std::vector<variable_status_t>& vstatus,
+                          i_t& deficient_repaired,
+                          std::vector<i_t>& superbasic_list);
   void clear()
   {
     pivot_indices_.clear();
@@ -492,6 +581,10 @@ class basis_update_mpf_t {
   f_t hypersparse_threshold_;
 
   mutable f_t work_estimate_{0.0};
+  // gtlu factor (deep-copied with this object); mutable: the solves are
+  // const here but gtlu keeps the spike of the last FTRAN
+  mutable gtlu_factor_handle_t gtlu_;
+  mutable lu_factor_metrics_t metrics_;
 };
 
 }  // namespace cuopt::mathematical_optimization::simplex

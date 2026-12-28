@@ -8,10 +8,20 @@
 #pragma once
 
 #include <cuopt/mathematical_optimization/optimization_problem.hpp>
+#include <cuopt/mathematical_optimization/pdlp/solver_settings.hpp>
+#include <cuopt/mathematical_optimization/pdlp/solver_solution.hpp>
 
 #include <cuopt/mathematical_optimization/io/mps_data_model.hpp>
 
+#include <dual_simplex/solution.hpp>
+#include <dual_simplex/solve.hpp>
+#include <dual_simplex/user_problem.hpp>
+#include <utilities/timer.hpp>
+
 #include <raft/core/handle.hpp>
+
+#include <atomic>
+#include <memory>
 
 namespace cuopt::mathematical_optimization {
 
@@ -32,6 +42,46 @@ cuopt::mathematical_optimization::optimization_problem_solution_t<i_t, f_t> solv
   pdlp_solver_settings_t<i_t, f_t> const& settings,
   const timer_t& timer,
   bool is_batch_mode = false);
+
+/**
+ * @brief Barrier solve of an LP by another thread, on its own copy of the problem, while the
+ *        caller goes on using the problem and the GPU.
+ *
+ * The thread that makes the object also destroys it, once run() has returned.
+ */
+template <typename i_t, typename f_t>
+class background_barrier_t {
+ public:
+  // settings.concurrent_halt (required) stops the solve; settings.time_limit counts from here
+  background_barrier_t(mip::problem_t<i_t, f_t>& problem,
+                       pdlp_solver_settings_t<i_t, f_t> const& settings);
+  ~background_barrier_t();
+
+  // Solves; never throws
+  void run();
+
+  // Whether run() has returned. The members below are valid only then.
+  bool finished() const { return finished_.load(std::memory_order_acquire); }
+  pdlp_termination_status_t status() const { return status_; }
+  double solve_time() const { return solve_time_; }
+  // In the space of the problem as solved, a minimization
+  const simplex::lp_solution_t<i_t, f_t>& host_solution() const { return solution_; }
+  // As the other LP solves return it, on the stream of `problem`
+  optimization_problem_solution_t<i_t, f_t> solution(mip::problem_t<i_t, f_t>& problem) const;
+
+ private:
+  pdlp_solver_settings_t<i_t, f_t> settings_;
+  timer_t timer_;
+  std::unique_ptr<simplex::user_problem_t<i_t, f_t>> host_problem_;
+  std::unique_ptr<raft::handle_t> handle_;
+  simplex::lp_solution_t<i_t, f_t> solution_{0, 0};
+  simplex::lp_status_t lp_status_;
+  pdlp_termination_status_t status_{pdlp_termination_status_t::NumericalError};
+  double solve_time_{0};
+  f_t norm_user_objective_{0};
+  f_t norm_rhs_{0};
+  std::atomic<bool> finished_{false};
+};
 
 /**
  * @brief Multi-GPU PDLP entry point that consumes the host MPS data model

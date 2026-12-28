@@ -128,6 +128,28 @@ class gpu_lp_solution_t : public lp_solution_interface_t<i_t, f_t> {
     return solution_.get_additional_termination_information(id).solved_by;
   }
 
+  i_t get_stopping_criterion(i_t id = 0) const override
+  {
+    const auto& info = solution_.get_additional_termination_information(id);
+    if (info.stopping_criterion == CUOPT_LP_STOPPING_CRITERION_NOT_REPORTED &&
+        info.solved_by == method_t::PDLP &&
+        solution_.get_termination_status(id) == pdlp_termination_status_t::Optimal) {
+      return CUOPT_LP_STOPPING_CRITERION_REQUESTED;
+    }
+    return info.stopping_criterion;
+  }
+
+  f_t get_relative_objective_gap(i_t id = 0) const override
+  {
+    const auto& info = solution_.get_additional_termination_information(id);
+    // PDLP's own point, not the vertex of its crossover
+    if (info.solved_by == method_t::PDLP &&
+        info.stopping_criterion == CUOPT_LP_STOPPING_CRITERION_NOT_REPORTED) {
+      return info.relative_gap;
+    }
+    return info.relative_objective_gap;
+  }
+
   const pdlp_warm_start_data_t<i_t, f_t>& get_pdlp_warm_start_data() const override
   {
     return const_cast<optimization_problem_solution_t<i_t, f_t>&>(solution_)
@@ -328,33 +350,37 @@ class gpu_lp_solution_t : public lp_solution_interface_t<i_t, f_t> {
                        .get_pdlp_warm_start_data();
       auto cpu_ws = convert_to_cpu_warmstart(gpu_ws, gpu_ws.current_primal_solution_.stream());
 
-      return std::make_unique<cpu_lp_solution_t<i_t, f_t>>(std::move(primal_host),
-                                                           std::move(dual_host),
-                                                           std::move(reduced_host),
-                                                           get_termination_status(),
-                                                           get_objective_value(),
-                                                           get_dual_objective_value(),
-                                                           get_solve_time(),
-                                                           get_l2_primal_residual(),
-                                                           get_l2_dual_residual(),
-                                                           get_gap(),
-                                                           get_num_iterations(),
-                                                           solved_by(),
-                                                           std::move(cpu_ws));
+      auto cpu_solution = std::make_unique<cpu_lp_solution_t<i_t, f_t>>(std::move(primal_host),
+                                                                        std::move(dual_host),
+                                                                        std::move(reduced_host),
+                                                                        get_termination_status(),
+                                                                        get_objective_value(),
+                                                                        get_dual_objective_value(),
+                                                                        get_solve_time(),
+                                                                        get_l2_primal_residual(),
+                                                                        get_l2_dual_residual(),
+                                                                        get_gap(),
+                                                                        get_num_iterations(),
+                                                                        solved_by(),
+                                                                        std::move(cpu_ws));
+      cpu_solution->set_stopping_criterion(get_stopping_criterion(), get_relative_objective_gap());
+      return cpu_solution;
     }
 
-    return std::make_unique<cpu_lp_solution_t<i_t, f_t>>(std::move(primal_host),
-                                                         std::move(dual_host),
-                                                         std::move(reduced_host),
-                                                         get_termination_status(),
-                                                         get_objective_value(),
-                                                         get_dual_objective_value(),
-                                                         get_solve_time(),
-                                                         get_l2_primal_residual(),
-                                                         get_l2_dual_residual(),
-                                                         get_gap(),
-                                                         get_num_iterations(),
-                                                         solved_by());
+    auto cpu_solution = std::make_unique<cpu_lp_solution_t<i_t, f_t>>(std::move(primal_host),
+                                                                      std::move(dual_host),
+                                                                      std::move(reduced_host),
+                                                                      get_termination_status(),
+                                                                      get_objective_value(),
+                                                                      get_dual_objective_value(),
+                                                                      get_solve_time(),
+                                                                      get_l2_primal_residual(),
+                                                                      get_l2_dual_residual(),
+                                                                      get_gap(),
+                                                                      get_num_iterations(),
+                                                                      solved_by());
+    cpu_solution->set_stopping_criterion(get_stopping_criterion(), get_relative_objective_gap());
+    return cpu_solution;
   }
 
   /**

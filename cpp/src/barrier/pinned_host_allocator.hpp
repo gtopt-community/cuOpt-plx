@@ -21,7 +21,7 @@ struct PinnedHostAllocator {
   PinnedHostAllocator(const PinnedHostAllocator<U>&) noexcept;
 
   T* allocate(std::size_t n);
-  void deallocate(T* p, std::size_t);
+  void deallocate(T* p, std::size_t) noexcept;
 };
 
 template <typename T, typename U>

@@ -159,6 +159,7 @@ enums:
     - TimeLimit
     - ConcurrentLimit
     - PrimalFeasible
+    - UnboundedOrInfeasible
 
   mip_termination_status:
     domain: solution
@@ -171,6 +172,8 @@ enums:
     - Unbounded
     - TimeLimit
     - WorkLimit
+    - UnboundedOrInfeasible
+    - NumericalError
 
   pdlp_solver_mode:
     domain: settings
@@ -524,7 +527,9 @@ pdlp_settings:
         description: >-
           Absolute term in PDLP's dual feasibility check:
           dual_feasibility < absolute_dual_tolerance + relative_dual_tolerance
-          * l2_norm(c).
+          * l2_norm(c). A value below 1e-6 also tightens the reduced cost
+          tolerance of the simplex methods and the crossover (1e-6), down to
+          1e-10.
         default: "1e-4"
         field_num: 5
         optional: true
@@ -1040,6 +1045,27 @@ mip_settings:
       field_num: 30
       type: int32
       optional: true
+  - strong_branching_total_iteration_limit:
+      param_name: mip_strong_branching_total_iteration_limit
+      description: >-
+        Maximum simplex iterations of all strong branching LPs at the root
+        together. The variables with the best single-pivot estimates get their
+        LPs first; the ones left keep their estimate. It does not apply to the
+        trial LPs in the tree. -1 sets no limit.
+      default: "-1 (no limit)"
+      field_num: 56
+      type: int32
+      optional: true
+  - reliability_branching_iteration_limit:
+      param_name: mip_reliability_branching_iteration_limit
+      description: >-
+        Maximum simplex iterations of the trial LPs of reliability branching in
+        the tree, plus half of the iterations of the node LPs. The iterations
+        of the root LP do not count.
+      default: "-1 (automatic)"
+      field_num: 57
+      type: int32
+      optional: true
 
     # Cut configuration
     # The individual cut-family toggles (mir_cuts, mixed_integer_gomory_cuts,
@@ -1229,14 +1255,14 @@ mip_settings:
     # still sends them on those numbers.
     - root_lp_time_ratio:
         param_name: mip_hyper_heuristic_root_lp_time_ratio
-        description: Fraction of the total time budget given to the root LP.
+        description: Fraction of the time left that the heuristics wait for the root LP.
         default: "0.1"
         field_num: 39
         optional: true
     - root_lp_max_time:
         param_name: mip_hyper_heuristic_root_lp_max_time
-        description: Hard cap in seconds on the root LP solve.
-        default: "15.0"
+        description: Time in seconds that the heuristics wait for a root LP by PDLP, or by barrier on another GPU; -1 waits until such a barrier ends, -2 derives it from the number of nonzeros. They always wait for the end of a barrier on their own GPU.
+        default: "-1.0"
         field_num: 40
         optional: true
     - rins_time_limit:
@@ -1336,6 +1362,15 @@ mip_settings:
         description: Ceiling on Papilo's probing.minbadgesize.
         default: "-1 (no override)"
         field_num: 54
+        type: int32
+        optional: true
+    - root_bounds_max_rounds:
+        param_name: mip_hyper_heuristic_root_bounds_max_rounds
+        description: >-
+          Rounds of bounds propagation on the whole problem in cuOpt's
+          presolve. -1 removes the cap: only a time limit of 60 s is left.
+        default: "200"
+        field_num: 55
         type: int32
         optional: true
 

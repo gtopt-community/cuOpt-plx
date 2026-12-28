@@ -28,8 +28,18 @@ struct mip_heuristics_hyper_params_t {
   i_t presolve_max_rounds          = -1;  // Papilo presolve rounds cap
   i_t papilo_probing_max_badgesize = -1;  // ceiling on Papilo's probing.minbadgesize
 
-  f_t root_lp_time_ratio                 = 0.1;     // fraction of total time for root LP
-  f_t root_lp_max_time                   = 15.0;    // hard cap on root LP seconds
+  // Rounds of bounds propagation on the whole problem in cuOpt's presolve; -1: no cap, only its
+  // time limit of 60 s. Propagation can creep for thousands of rounds that change nothing useful.
+  i_t root_bounds_max_rounds = 200;
+
+  // How long PDLP may work on the root LP before the heuristics start. -1 and -2: a time derived
+  // from the nonzeros (see root_lp.hpp). Any other is used as is. The heuristics never run on a
+  // GPU while the root barrier runs on it, so there no value starts them before its end; with
+  // branch and bound no value stops barrier either. For a barrier on another GPU the value is also
+  // the longest wait, except for -1, which waits for its end. Without branch and bound the value
+  // also stops barrier.
+  f_t root_lp_time_ratio                 = 0.1;     // cap as a fraction of the time left
+  f_t root_lp_max_time                   = -1.0;    // cap in seconds
   f_t rins_time_limit                    = 3.0;     // per-call RINS sub-MIP time
   f_t rins_max_time_limit                = 20.0;    // ceiling for RINS adaptive time budget
   f_t rins_fix_rate                      = 0.5;     // RINS variable fix rate

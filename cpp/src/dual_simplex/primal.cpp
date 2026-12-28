@@ -6,6 +6,7 @@
 /* clang-format on */
 
 #include <dual_simplex/primal.hpp>
+#include <utilities/user_interrupt.hpp>
 
 #include <dual_simplex/basis_solves.hpp>
 #include <dual_simplex/basis_updates.hpp>
@@ -15,6 +16,7 @@
 #include <math_optimization/tic_toc.hpp>
 
 #include <algorithm>
+#include <numeric>
 
 namespace cuopt::mathematical_optimization::simplex {
 
@@ -420,12 +422,20 @@ void compute_delta_z(const csr_matrix_t<i_t, f_t>& Arow,
                      const std::vector<variable_status_t>& vstatus,
                      const sparse_vector_t<i_t, f_t>& delta_y,
                      std::vector<f_t>& delta_z,
+                     std::vector<i_t>& delta_z_index,
+                     std::vector<char>& delta_z_mark,
                      f_t& work_estimate)
 {
   // A^T delta_y + delta_z = 0
   // delta_z = -A^T delta_y = - sum_i A(i, :) * delta_y_i
-  std::fill(delta_z.begin(), delta_z.end(), 0.0);
-  work_estimate += delta_z.size();
+  // delta_z_index lists the (nonbasic) columns written, each once: the
+  // callers visit these and not all n columns
+  for (const i_t j : delta_z_index) {
+    delta_z[j]      = 0.0;
+    delta_z_mark[j] = 0;
+  }
+  work_estimate += 2 * delta_z_index.size();
+  delta_z_index.clear();
   for (i_t k = 0; k < static_cast<i_t>(delta_y.i.size()); ++k) {
     const i_t i         = delta_y.i[k];
     const f_t delta_y_i = delta_y.x[k];
@@ -433,7 +443,13 @@ void compute_delta_z(const csr_matrix_t<i_t, f_t>& Arow,
     const i_t row_end   = Arow.row_start[i + 1];
     for (i_t p = row_start; p < row_end; ++p) {
       const i_t j = Arow.j[p];
-      if (vstatus[j] != variable_status_t::BASIC) { delta_z[j] -= Arow.x[p] * delta_y_i; }
+      if (vstatus[j] != variable_status_t::BASIC) {
+        delta_z[j] -= Arow.x[p] * delta_y_i;
+        if (!delta_z_mark[j]) {
+          delta_z_mark[j] = 1;
+          delta_z_index.push_back(j);
+        }
+      }
     }
     work_estimate += 5 * (row_end - row_start);
   }
@@ -462,17 +478,16 @@ void update_y(f_t dual_step_length,
 
 template <typename i_t, typename f_t>
 void update_z(f_t dual_step_length,
-              const std::vector<i_t>& nonbasic_list,
+              const std::vector<i_t>& delta_z_index,
               i_t entering_index,
               const std::vector<f_t>& delta_z,
               std::vector<f_t>& z,
               f_t& work_estimate)
 {
-  for (i_t k = 0; k < static_cast<i_t>(nonbasic_list.size()); ++k) {
-    const i_t j = nonbasic_list[k];
+  for (const i_t j : delta_z_index) {
     z[j] += dual_step_length * delta_z[j];
   }
-  work_estimate += 3 * nonbasic_list.size();
+  work_estimate += 3 * delta_z_index.size();
   z[entering_index] = 0.0;
 }
 
@@ -560,22 +575,21 @@ f_t primal_constraint_residual(const lp_problem_t<i_t, f_t>& lp, const std::vect
   return vector_norm_inf<i_t, f_t>(residual);
 }
 
-}  // namespace
-
 template <typename i_t, typename f_t>
-i_t primal_ratio_test(const lp_problem_t<i_t, f_t>& lp,
-                      const simplex_solver_settings_t<i_t, f_t>& settings,
-                      const std::vector<variable_status_t>& vstatus,
-                      const std::vector<i_t>& basic_list,
-                      std::vector<f_t>& x,
-                      std::vector<f_t>& delta_x,
-                      f_t& step_length,
-                      i_t& basic_leaving,
-                      i_t entering_index,
-                      i_t direction,
-                      f_t& work_estimate)
+i_t primal_ratio_test_positions(const lp_problem_t<i_t, f_t>& lp,
+                                const simplex_solver_settings_t<i_t, f_t>& settings,
+                                const std::vector<i_t>& basic_list,
+                                const std::vector<i_t>& positions,
+                                std::vector<f_t>& x,
+                                std::vector<f_t>& delta_x,
+                                f_t& step_length,
+                                i_t& basic_leaving,
+                                i_t entering_index,
+                                i_t direction,
+                                f_t& work_estimate)
 {
-  const i_t m              = lp.num_rows;
+  // positions: the basis positions where delta_x can be nonzero, increasing
+  // (the first of several equal pivots wins, as in a scan of all rows)
   basic_leaving            = -1;
   i_t leaving_index        = -1;
   constexpr f_t pivot_tol  = 1e-8;
@@ -599,7 +613,7 @@ i_t primal_ratio_test(const lp_problem_t<i_t, f_t>& lp,
   }
 
   // Pass 1: compute alpha_1 (Harris step)
-  for (i_t k = 0; k < m; ++k) {
+  for (const i_t k : positions) {
     const i_t j = basic_list[k];
     if (std::abs(delta_x[j]) <= pivot_tol) { continue; }
 
@@ -656,7 +670,7 @@ i_t primal_ratio_test(const lp_problem_t<i_t, f_t>& lp,
     }
   }
 
-  for (i_t k = 0; k < m; ++k) {
+  for (const i_t k : positions) {
     const i_t j = basic_list[k];
     if (std::abs(delta_x[j]) <= pivot_tol) { continue; }
 
@@ -716,8 +730,38 @@ i_t primal_ratio_test(const lp_problem_t<i_t, f_t>& lp,
     }
   }
 
-  work_estimate += 10 * m;
+  work_estimate += 10 * positions.size();
   return leaving_index;
+}
+
+}  // namespace
+
+template <typename i_t, typename f_t>
+i_t primal_ratio_test(const lp_problem_t<i_t, f_t>& lp,
+                      const simplex_solver_settings_t<i_t, f_t>& settings,
+                      const std::vector<variable_status_t>& vstatus,
+                      const std::vector<i_t>& basic_list,
+                      std::vector<f_t>& x,
+                      std::vector<f_t>& delta_x,
+                      f_t& step_length,
+                      i_t& basic_leaving,
+                      i_t entering_index,
+                      i_t direction,
+                      f_t& work_estimate)
+{
+  std::vector<i_t> positions(lp.num_rows);
+  std::iota(positions.begin(), positions.end(), 0);
+  return primal_ratio_test_positions(lp,
+                                     settings,
+                                     basic_list,
+                                     positions,
+                                     x,
+                                     delta_x,
+                                     step_length,
+                                     basic_leaving,
+                                     entering_index,
+                                     direction,
+                                     work_estimate);
 }
 
 template <typename i_t, typename f_t>
@@ -742,26 +786,18 @@ primal_status_t primal_phase2(i_t phase,
   assert(superbasic_list.size() == 0);
   assert(nonbasic_list.size() == n - m);
 
-  // Compute L*U = A(p, basic_list)
-  csc_matrix_t<i_t, f_t> L(m, m, 1);
-  csc_matrix_t<i_t, f_t> U(m, m, 1);
-  std::vector<i_t> pinv(m);
-  std::vector<i_t> p(m);
-  std::vector<i_t> q(m);
-  std::vector<i_t> deficient;
-  std::vector<i_t> slacks_needed;
-  i_t rank = factorize_basis(lp.A,
-                             settings,
-                             basic_list,
-                             start_time,
-                             L,
-                             U,
-                             p,
-                             pinv,
-                             q,
-                             deficient,
-                             slacks_needed,
-                             work_estimate);
+  // Factorize B = A(:, basic_list) with the configured factor backend
+  basis_update_mpf_t<i_t, f_t> ft(m, settings.refactor_frequency);
+  i_t deficient_repaired = 0;
+  const i_t rank         = ft.refactor_basis(lp.A,
+                                     settings,
+                                     lp.lower,
+                                     lp.upper,
+                                     start_time,
+                                     basic_list,
+                                     nonbasic_list,
+                                     vstatus,
+                                     deficient_repaired);
   if (rank == CONCURRENT_HALT_RETURN) {
     settings.log.printf("Concurrent halt in primal phase2\n");
     return primal_status_t::CONCURRENT_LIMIT;
@@ -770,45 +806,11 @@ primal_status_t primal_phase2(i_t phase,
   } else if (rank < 0) {
     return toc(start_time) > settings.time_limit ? primal_status_t::TIME_LIMIT
                                                  : primal_status_t::NUMERICAL;
-  } else if (rank != m) {
-    settings.log.debug("Failed to factorize basis. rank %d m %d\n", rank, m);
-    basis_repair(lp.A,
-                 settings,
-                 lp.lower,
-                 lp.upper,
-                 deficient,
-                 slacks_needed,
-                 basic_list,
-                 nonbasic_list,
-                 superbasic_list,
-                 vstatus,
-                 work_estimate);
-    rank = factorize_basis(lp.A,
-                           settings,
-                           basic_list,
-                           start_time,
-                           L,
-                           U,
-                           p,
-                           pinv,
-                           q,
-                           deficient,
-                           slacks_needed,
-                           work_estimate);
-    if (rank == CONCURRENT_HALT_RETURN) {
-      return primal_status_t::CONCURRENT_LIMIT;
-    } else if (rank == TIME_LIMIT_RETURN) {
-      return primal_status_t::TIME_LIMIT;
-    } else if (rank < 0) {
-      settings.log.printf("Failed to factorize basis after repair. rank %d m %d\n", rank, m);
-      return toc(start_time) > settings.time_limit ? primal_status_t::TIME_LIMIT
-                                                   : primal_status_t::NUMERICAL;
-    } else {
-      settings.log.debug("Basis repaired\n");
-    }
+  } else if (rank > 0) {
+    settings.log.printf("Failed to factorize basis after repair. rank %d m %d\n", rank, m);
+    return toc(start_time) > settings.time_limit ? primal_status_t::TIME_LIMIT
+                                                 : primal_status_t::NUMERICAL;
   }
-  reorder_basic_list(q, basic_list);
-  basis_update_mpf_t<i_t, f_t> ft(L, U, p, settings.refactor_frequency);
 
   return primal_phase2_with_advanced_basis(phase,
                                            start_time,
@@ -939,13 +941,19 @@ primal_status_t primal_phase2_with_advanced_basis(
 
   if (work_estimate > settings.work_limit) { return primal_status_t::WORK_LIMIT; }
 
-  primal_timers_t<i_t, f_t> timers(false);
+  // an LP solve logs where its time goes; the solves of a MIP stay quiet
+  primal_timers_t<i_t, f_t> timers(settings.inside_mip == 0);
+
+  // Sparse step data, kept between iterations (all zero outside the lists)
+  std::vector<f_t> scaled_delta_xB(m, 0.0);
+  std::vector<i_t> delta_xB_position;
+  std::vector<i_t> delta_x_index;
+  std::vector<i_t> delta_z_index;
+  std::vector<char> delta_z_mark(n, 0);
 
   while (iter < iter_limit) {
     if (toc(start_time) > settings.time_limit) { return primal_status_t::TIME_LIMIT; }
-    if (settings.concurrent_halt != nullptr && *settings.concurrent_halt == 1) {
-      return primal_status_t::CONCURRENT_LIMIT;
-    }
+    if (cuopt::halt_requested(settings)) { return primal_status_t::CONCURRENT_LIMIT; }
     if (work_estimate + basis_update.work_estimate() > settings.work_limit) {
       return primal_status_t::WORK_LIMIT;
     }
@@ -1179,21 +1187,30 @@ primal_status_t primal_phase2_with_advanced_basis(
     sparse_vector_t<i_t, f_t> utilde_sparse(m, 0);
     timers.start_timer(work_estimate + basis_update.work_estimate());
     basis_update.b_solve(rhs_sparse, scaled_delta_xB_sparse, utilde_sparse);
-    std::vector<f_t> scaled_delta_xB(m);
-    scaled_delta_xB_sparse.to_dense(scaled_delta_xB);
-    work_estimate += m + scaled_delta_xB_sparse.i.size();
-
-    for (i_t k = 0; k < m; ++k) {
-      const i_t j = basic_list[k];
-      delta_x[j]  = -direction * scaled_delta_xB[k];
+    // delta_x and scaled_delta_xB are zero outside the entries of the last
+    // iteration: only those are cleared and only the new ones written
+    for (const i_t k : delta_xB_position) {
+      scaled_delta_xB[k] = 0.0;
     }
-    work_estimate += 3 * m;
-    for (i_t k = 0; k < n - m; ++k) {
-      const i_t j = nonbasic_list[k];
-      delta_x[j]  = 0.0;
+    for (const i_t j : delta_x_index) {
+      delta_x[j] = 0.0;
     }
-    work_estimate += 2 * (n - m);
+    delta_xB_position.clear();
+    delta_x_index.clear();
+    const i_t delta_xB_nz = static_cast<i_t>(scaled_delta_xB_sparse.i.size());
+    for (i_t p = 0; p < delta_xB_nz; ++p) {
+      const i_t k        = scaled_delta_xB_sparse.i[p];
+      const f_t v        = scaled_delta_xB_sparse.x[p];
+      const i_t j        = basic_list[k];
+      scaled_delta_xB[k] = v;
+      delta_x[j]         = -direction * v;
+      delta_xB_position.push_back(k);
+      delta_x_index.push_back(j);
+    }
+    std::sort(delta_xB_position.begin(), delta_xB_position.end());
     delta_x[entering_index] = direction;
+    delta_x_index.push_back(entering_index);
+    work_estimate += 10 * delta_xB_nz;
     timers.ftran_time += timers.stop_timer(work_estimate + basis_update.work_estimate());
 
 #ifdef CHECK_NULLSPACE
@@ -1211,17 +1228,17 @@ primal_status_t primal_phase2_with_advanced_basis(
     timers.start_timer(work_estimate + basis_update.work_estimate());
     i_t basic_leaving;
     f_t step_length;
-    i_t leaving_index = primal_ratio_test(lp,
-                                          settings,
-                                          vstatus,
-                                          basic_list,
-                                          x,
-                                          delta_x,
-                                          step_length,
-                                          basic_leaving,
-                                          entering_index,
-                                          direction,
-                                          work_estimate);
+    i_t leaving_index = primal_ratio_test_positions(lp,
+                                                    settings,
+                                                    basic_list,
+                                                    delta_xB_position,
+                                                    x,
+                                                    delta_x,
+                                                    step_length,
+                                                    basic_leaving,
+                                                    entering_index,
+                                                    direction,
+                                                    work_estimate);
     timers.ratio_test_time += timers.stop_timer(work_estimate + basis_update.work_estimate());
     if (leaving_index == -1 && step_length >= inf) {
       settings.log.printf("No leaving variable. Primal unbounded?\n");
@@ -1230,11 +1247,12 @@ primal_status_t primal_phase2_with_advanced_basis(
 
     const bool basis_updated = (leaving_index != -1);
     bool recompute_duals     = false;
+    bool x_recomputed        = false;
     timers.start_timer(work_estimate + basis_update.work_estimate());
-    for (i_t j = 0; j < n; ++j) {
+    for (const i_t j : delta_x_index) {
       x[j] += step_length * delta_x[j];
     }
-    work_estimate += 2 * n;
+    work_estimate += 3 * delta_x_index.size();
     timers.update_x_time += timers.stop_timer(work_estimate + basis_update.work_estimate());
 
 #ifdef COMPUTE_RESIDUAL
@@ -1294,11 +1312,12 @@ primal_status_t primal_phase2_with_advanced_basis(
 
       if (!should_refactor) {
         timers.start_timer(work_estimate + basis_update.work_estimate());
-        compute_delta_z(Arow, vstatus, delta_y, delta_z, work_estimate);
+        compute_delta_z(
+          Arow, vstatus, delta_y, delta_z, delta_z_index, delta_z_mark, work_estimate);
         timers.delta_z_time += timers.stop_timer(work_estimate + basis_update.work_estimate());
         timers.start_timer(work_estimate + basis_update.work_estimate());
         update_y(dual_step_length, delta_y, y, work_estimate);
-        update_z(dual_step_length, nonbasic_list, entering_index, delta_z, z, work_estimate);
+        update_z(dual_step_length, delta_z_index, entering_index, delta_z, z, work_estimate);
         timers.update_duals_time += timers.stop_timer(work_estimate + basis_update.work_estimate());
 
         // Devex weight update (only when using Devex pricing)
@@ -1313,8 +1332,7 @@ primal_status_t primal_phase2_with_advanced_basis(
           // Update weights for all nonbasic columns using the pivot row (delta_z)
           // After compute_delta_z and update_z, delta_z[j] still holds the raw
           // pivot row entries (update_z multiplies by dual_step_length into z, not delta_z)
-          for (i_t k = 0; k < n - m; ++k) {
-            const i_t j         = nonbasic_list[k];
+          for (const i_t j : delta_z_index) {
             const f_t a_j       = delta_z[j];
             const f_t candidate = (a_j * a_j / pivot_sq) * w_enter;
             if (candidate > devex_weight[j]) { devex_weight[j] = candidate; }
@@ -1323,7 +1341,7 @@ primal_status_t primal_phase2_with_advanced_basis(
           devex_weight[leaving_index] = std::max(1.0 / pivot_sq, f_t(1e-4));
           // Weight for entering variable (now basic) — reset
           devex_weight[entering_index] = 1.0;
-          work_estimate += 5 * (n - m);
+          work_estimate += 5 * delta_z_index.size();
           // Reset framework if too many bad weights
           if (num_bad_devex_weight > 3) {
             std::fill(devex_weight.begin(), devex_weight.end(), f_t(1.0));
@@ -1356,6 +1374,7 @@ primal_status_t primal_phase2_with_advanced_basis(
         work_estimate += basis_update.work_estimate();
         basis_update.clear_work_estimate();
         recompute_duals = true;
+        x_recomputed    = true;
         // Factor matches basic_list: rebuild x_B so Ax = b exactly.
         set_primal_variables_on_bounds(lp, settings, vstatus, x, work_estimate);
         compute_basic_primal_variables(
@@ -1365,6 +1384,7 @@ primal_status_t primal_phase2_with_advanced_basis(
       } else if (rebuild_x_after_bound_snap) {
         // FT update already matches the new basis; recompute x_B with the leaving variable
         // snapped onto its bound.
+        x_recomputed = true;
         compute_basic_primal_variables(
           lp, basis_update, basic_list, nonbasic_list, x, work_estimate);
       }
@@ -1378,7 +1398,19 @@ primal_status_t primal_phase2_with_advanced_basis(
       }
     }
 
-    primal_inf = primal_infeasibility(lp, settings, vstatus, x, num_primal_inf, work_estimate);
+    // Without an infeasible basic before the step, only an entry the step moved
+    // can be one now: the scan of all columns is needed only then, or when
+    // x_B was recomputed
+    bool scan_primal = num_primal_inf != 0 || x_recomputed;
+    for (std::size_t p = 0; !scan_primal && p < delta_x_index.size(); ++p) {
+      const i_t j = delta_x_index[p];
+      scan_primal = !(x[j] >= lp.lower[j] - settings.primal_tol &&
+                      x[j] <= lp.upper[j] + settings.primal_tol);
+    }
+    work_estimate += 4 * delta_x_index.size();
+    if (scan_primal) {
+      primal_inf = primal_infeasibility(lp, settings, vstatus, x, num_primal_inf, work_estimate);
+    }
     if (primal_inf > primal_tol) {
       if (phase != 1) {
         settings.log.printf(
@@ -1415,15 +1447,15 @@ primal_status_t primal_phase2_with_advanced_basis(
                              work_estimate);
     }
 
-    obj = compute_objective(lp, x);
-    work_estimate += 2 * n;
-    dual_inf = dual_infeasibility(lp, vstatus, z, pricing_dual_tol, num_dual_inf, work_estimate);
-
     iter++;
 
     f_t now = toc(start_time);
     if ((iter - start_iter) < settings.first_iteration_log ||
         (iter % settings.iteration_log_frequency) == 0 || switched_phase) {
+      // only the log reads these two between optimality checks
+      obj = compute_objective(lp, x);
+      work_estimate += 2 * n;
+      dual_inf = dual_infeasibility(lp, vstatus, z, pricing_dual_tol, num_dual_inf, work_estimate);
       const f_t user_obj = compute_user_objective(lp, obj);
       settings.log.printf("%5d %+.16e %7d %.8e %.2f\n",
                           iter,

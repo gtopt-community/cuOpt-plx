@@ -17,6 +17,7 @@
 
 #include <raft/core/copy.hpp>
 
+#include <limits>
 #include <vector>
 
 namespace cuopt {
@@ -153,6 +154,16 @@ class cpu_lp_solution_t : public lp_solution_interface_t<i_t, f_t> {
 
   method_t solved_by(i_t = 0) const override { return solved_by_; }
 
+  i_t get_stopping_criterion(i_t = 0) const override { return stopping_criterion_; }
+
+  f_t get_relative_objective_gap(i_t = 0) const override { return relative_objective_gap_; }
+
+  void set_stopping_criterion(i_t stopping_criterion, f_t relative_objective_gap)
+  {
+    stopping_criterion_     = stopping_criterion;
+    relative_objective_gap_ = relative_objective_gap;
+  }
+
   const pdlp_warm_start_data_t<i_t, f_t>& get_pdlp_warm_start_data() const override
   {
     throw cuopt::logic_error(
@@ -269,6 +280,8 @@ class cpu_lp_solution_t : public lp_solution_interface_t<i_t, f_t> {
   f_t gap_;
   i_t num_iterations_;
   method_t solved_by_;
+  i_t stopping_criterion_{0};
+  f_t relative_objective_gap_{std::numeric_limits<f_t>::quiet_NaN()};
 
   // PDLP warm start data (embedded struct, CPU-backed using std::vector)
   cpu_pdlp_warm_start_data_t<i_t, f_t> pdlp_warm_start_data_;

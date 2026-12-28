@@ -1,5 +1,9 @@
 # Security
 
+> This repository is **cuOpt-plx**, an independent fork. Report a security problem of
+> the fork with the private vulnerability report of this repository (Security tab). The
+> text below is NVIDIA's policy for cuOpt itself.
+
 ## Reporting Security Issues
 
 > [!WARNING]

@@ -6,6 +6,7 @@
 /* clang-format on */
 
 #include <dual_simplex/bound_flipping_ratio_test.hpp>
+#include <utilities/user_interrupt.hpp>
 
 #include <math_optimization/tic_toc.hpp>
 
@@ -134,9 +135,7 @@ i_t bound_flipping_ratio_test_t<i_t, f_t>::limit_last_bucket(std::vector<i_t>& c
   // only the partition containing the slope crossing needs another scan.
   while (first < end) {
     if (toc(start_time_) > settings_.time_limit) return RATIO_TEST_TIME_LIMIT;
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
-      return CONCURRENT_HALT_RETURN;
-    }
+    if (cuopt::halt_requested(settings_)) { return CONCURRENT_HALT_RETURN; }
     const f_t split = ratios[candidates[first + (end - first) / 2]];
     i_t lower = first, scan = first, upper = end;
     f_t lower_weight = 0.0, equal_weight = 0.0;
@@ -390,9 +389,7 @@ i_t bound_flipping_ratio_test_t<i_t, f_t>::compute_step_length(f_t& step_length,
   // This is O(num_buckets * num_candidates)
   while (cumulative_slope >= 0.0 && scan_start < num_candidates && threshold <= max_step_length) {
     if (toc(start_time_) > settings_.time_limit) { return RATIO_TEST_TIME_LIMIT; }
-    if (settings_.concurrent_halt != nullptr && *settings_.concurrent_halt == 1) {
-      return CONCURRENT_HALT_RETURN;
-    }
+    if (cuopt::halt_requested(settings_)) { return CONCURRENT_HALT_RETURN; }
     f_t next_threshold = inf;
     i_t write          = scan_start;
     last_bucket_slope  = cumulative_slope;

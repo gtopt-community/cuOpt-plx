@@ -16,6 +16,7 @@
 #include <cuopt/utilities/timestamp_utils.hpp>
 #include <linear_algebra/sparse_matrix.hpp>
 #include <pdlp/cuopt_c_internal.hpp>
+#include <utilities/gpu_context.hpp>
 #include <utilities/logger.hpp>
 
 #include <optional>
@@ -25,6 +26,7 @@
 #include <cuopt/version_config.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -105,6 +107,21 @@ solver_settings_handle_t* get_settings_handle(cuOptSolverSettings settings)
 }
 
 namespace {
+
+// Before a problem is created in GPU memory: its constructor would throw through the C interface
+bool gpu_is_unusable()
+{
+  if (get_memory_backend_type() != cuopt::mathematical_optimization::memory_backend_t::GPU) {
+    return false;
+  }
+  try {
+    cuopt::expect_gpu_context(cudaStreamPerThread);
+  } catch (const cuopt::logic_error& e) {
+    CUOPT_LOG_ERROR("%s", e.what());
+    return true;
+  }
+  return false;
+}
 
 // ---- Generic problem-attribute helpers (used by cuOptGetProblem*Attribute below) ----
 
@@ -278,6 +295,13 @@ cuopt_int_t cuOptGetVersion(cuopt_int_t* version_major,
   return CUOPT_SUCCESS;
 }
 
+cuopt_int_t cuOptGetForkRevision(cuopt_int_t* revision)
+{
+  if (revision == nullptr) { return CUOPT_INVALID_ARGUMENT; }
+  *revision = 6;  // the N of the tag gtopt-<version>-plx.<N>
+  return CUOPT_SUCCESS;
+}
+
 cuopt_int_t cuOptReadProblem(const char* filename, cuOptOptimizationProblem* problem_ptr)
 {
   // Validate C-API inputs before any allocation. A null/empty filename or a
@@ -287,6 +311,7 @@ cuopt_int_t cuOptReadProblem(const char* filename, cuOptOptimizationProblem* pro
     return CUOPT_INVALID_ARGUMENT;
   }
 
+  if (gpu_is_unusable()) { return CUOPT_RUNTIME_ERROR; }
   problem_and_stream_view_t* problem_and_stream =
     new problem_and_stream_view_t(get_memory_backend_type());
   std::string filename_str(filename);
@@ -363,6 +388,7 @@ cuopt_int_t cuOptCreateProblem(cuopt_int_t num_constraints,
     if (!is_valid_public_var_type_code(variable_types[j])) { return CUOPT_INVALID_ARGUMENT; }
   }
 
+  if (gpu_is_unusable()) { return CUOPT_RUNTIME_ERROR; }
   problem_and_stream_view_t* problem_and_stream =
     new problem_and_stream_view_t(get_memory_backend_type());
   try {
@@ -427,6 +453,7 @@ cuopt_int_t cuOptCreateRangedProblem(cuopt_int_t num_constraints,
     }
   }
 
+  if (gpu_is_unusable()) { return CUOPT_RUNTIME_ERROR; }
   problem_and_stream_view_t* problem_and_stream =
     new problem_and_stream_view_t(get_memory_backend_type());
   try {
@@ -501,6 +528,7 @@ cuopt_int_t cuOptCreateQuadraticProblem(
 
   CUOPT_LOG_WARN("%s", k_deprecated_quadratic_problem_msg);
 
+  if (gpu_is_unusable()) { return CUOPT_RUNTIME_ERROR; }
   problem_and_stream_view_t* problem_and_stream =
     new problem_and_stream_view_t(get_memory_backend_type());
   try {
@@ -570,6 +598,7 @@ cuopt_int_t cuOptCreateQuadraticRangedProblem(
 
   CUOPT_LOG_WARN("%s", k_deprecated_quadratic_ranged_problem_msg);
 
+  if (gpu_is_unusable()) { return CUOPT_RUNTIME_ERROR; }
   problem_and_stream_view_t* problem_and_stream =
     new problem_and_stream_view_t(get_memory_backend_type());
   try {
@@ -1059,6 +1088,14 @@ cuopt_int_t cuOptSetLogCallback(cuOptSolverSettings settings,
   return CUOPT_SUCCESS;
 }
 
+cuopt_int_t cuOptSetInterruptFlag(cuOptSolverSettings settings, const int* flag)
+{
+  if (settings == nullptr) { return CUOPT_INVALID_ARGUMENT; }
+  get_settings_handle(settings)->settings->get_pdlp_settings().user_interrupt = flag;
+  get_settings_handle(settings)->settings->get_mip_settings().user_interrupt  = flag;
+  return CUOPT_SUCCESS;
+}
+
 cuopt_int_t cuOptSetInitialPrimalSolution(cuOptSolverSettings settings,
                                           const cuopt_float_t* primal_solution,
                                           cuopt_int_t num_variables)
@@ -1412,6 +1449,8 @@ cuopt_int_t cuOptGetSolutionIntAttribute(cuOptSolution solution,
       CUOPT_READ_LP_ATTRIBUTE(
         CUOPT_SOLUTION_ATTR_LP_NUM_ITERATIONS, get_num_iterations, cuopt_int_t)
       CUOPT_READ_LP_ATTRIBUTE(CUOPT_SOLUTION_ATTR_LP_SOLVED_BY, solved_by, cuopt_int_t)
+      CUOPT_READ_LP_ATTRIBUTE(
+        CUOPT_SOLUTION_ATTR_LP_STOPPING_CRITERION, get_stopping_criterion, cuopt_int_t)
       CUOPT_READ_MIP_ATTRIBUTE(CUOPT_SOLUTION_ATTR_MIP_NUM_NODES, get_num_nodes, cuopt_int_t)
       CUOPT_READ_MIP_ATTRIBUTE(
         CUOPT_SOLUTION_ATTR_MIP_NUM_SIMPLEX_ITERATIONS, get_num_simplex_iterations, cuopt_int_t)
@@ -1436,16 +1475,24 @@ cuopt_int_t cuOptGetSolutionFloatAttribute(cuOptSolution solution,
       CUOPT_READ_LP_ATTRIBUTE(
         CUOPT_SOLUTION_ATTR_LP_DUAL_RESIDUAL, get_l2_dual_residual, cuopt_float_t)
       CUOPT_READ_LP_ATTRIBUTE(CUOPT_SOLUTION_ATTR_LP_GAP, get_gap, cuopt_float_t)
-      CUOPT_READ_MIP_ATTRIBUTE(
-        CUOPT_SOLUTION_ATTR_MIP_PRESOLVE_TIME, get_presolve_time, cuopt_float_t)
-      CUOPT_READ_MIP_ATTRIBUTE(CUOPT_SOLUTION_ATTR_MIP_MAX_CONSTRAINT_VIOLATION,
-                               get_max_constraint_violation,
-                               cuopt_float_t)
-      CUOPT_READ_MIP_ATTRIBUTE(
-        CUOPT_SOLUTION_ATTR_MIP_MAX_INT_VIOLATION, get_max_int_violation, cuopt_float_t)
-      CUOPT_READ_MIP_ATTRIBUTE(CUOPT_SOLUTION_ATTR_MIP_MAX_VARIABLE_BOUND_VIOLATION,
-                               get_max_variable_bound_violation,
-                               cuopt_float_t)
+      case CUOPT_SOLUTION_ATTR_LP_RELATIVE_OBJECTIVE_GAP: {
+        auto* lp = as_lp_solution(solution);
+        if (lp == nullptr) { return CUOPT_INVALID_ARGUMENT; }
+        const auto gap = lp->get_relative_objective_gap();
+        if (std::isnan(gap)) { return CUOPT_INVALID_ARGUMENT; }
+        *value_out = static_cast<cuopt_float_t>(gap);
+        return CUOPT_SUCCESS;
+      }
+        CUOPT_READ_MIP_ATTRIBUTE(
+          CUOPT_SOLUTION_ATTR_MIP_PRESOLVE_TIME, get_presolve_time, cuopt_float_t)
+        CUOPT_READ_MIP_ATTRIBUTE(CUOPT_SOLUTION_ATTR_MIP_MAX_CONSTRAINT_VIOLATION,
+                                 get_max_constraint_violation,
+                                 cuopt_float_t)
+        CUOPT_READ_MIP_ATTRIBUTE(
+          CUOPT_SOLUTION_ATTR_MIP_MAX_INT_VIOLATION, get_max_int_violation, cuopt_float_t)
+        CUOPT_READ_MIP_ATTRIBUTE(CUOPT_SOLUTION_ATTR_MIP_MAX_VARIABLE_BOUND_VIOLATION,
+                                 get_max_variable_bound_violation,
+                                 cuopt_float_t)
       default: return CUOPT_INVALID_ARGUMENT;
     }
   } catch (const std::exception& e) {

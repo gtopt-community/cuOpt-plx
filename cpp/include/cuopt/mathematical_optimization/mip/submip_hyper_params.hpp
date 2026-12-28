@@ -57,4 +57,9 @@ struct mip_submip_hyper_params_t {
 
   // Run CPU FJ over the sub-MIP
   bool enable_cpufj = true;
+
+  // Give the CPU FJ lanes of the neighborhood searches and of the early heuristics the LP
+  // relaxation. The lanes that ask for it then start from its solution and optimize the continuous
+  // columns of their points; without it they skip both.
+  bool cpufj_lp_relaxation = false;
 };

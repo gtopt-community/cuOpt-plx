@@ -36,6 +36,7 @@
 #include <mip_heuristics/presolve/bhw_coeff_reduce.hpp>
 #include <mip_heuristics/presolve/gf2_presolve.hpp>
 #include <mip_heuristics/presolve/indicator_strengthening.hpp>
+#include <mip_heuristics/presolve/papilo_bound_changes.hpp>
 #include <mip_heuristics/presolve/single_lock_dual_aggregation.hpp>
 #include <mip_heuristics/presolve/third_party_presolve.hpp>
 #include <mip_heuristics/utils.hpp>
@@ -693,14 +694,20 @@ bool has_large_magnitude_data(io::mps_data_model_t<i_t, f_t> const& mps)
            large_range_threshold;
 }
 
-void check_postsolve_status(const papilo::PostsolveStatus& status)
+// With dual values Papilo also asks for exact complementarity in each column, which a point of
+// barrier or PDLP does not have. So a failure says nothing about the constraints there. The caller
+// measures the violation of the rows.
+void check_postsolve_status(const papilo::PostsolveStatus& status, bool with_duals)
 {
   switch (status) {
     case papilo::PostsolveStatus::kOk: CUOPT_LOG_DEBUG("Post-solve status: succeeded"); break;
     case papilo::PostsolveStatus::kFailed:
-      CUOPT_LOG_INFO(
-        "Post-solve status: Post solved solution violates constraints. This is most likely due to "
-        "different tolerances.");
+      if (with_duals) {
+        CUOPT_LOG_DEBUG(
+          "Post-solve status: the post solved solution is not optimal at Papilo's tolerances");
+        break;
+      }
+      CUOPT_LOG_DEBUG("Post-solve status: the point is beyond Papilo's tolerances");
       break;
   }
 }
@@ -850,6 +857,7 @@ third_party_presolve_status_t third_party_presolve_t<i_t, f_t>::apply_pslp(
     Settings* settings = default_settings();
     settings->verbose  = false;
     settings->max_time = time_limit;
+    settings->lp_fold  = pslp_lp_fold_;
 
     auto start_time      = std::chrono::high_resolution_clock::now();
     Presolver* presolver = new_presolver(coefficients.data(),
@@ -1313,17 +1321,39 @@ void third_party_presolve_t<i_t, f_t>::undo_pslp(std::vector<f_t>& primal_soluti
   if (pslp_postsolve_skip_) { return; }
 
   if constexpr (std::is_same_v<f_t, double>) {
-    // PSLP postsolve reads from the passed-in host buffers and writes the
-    // uncrushed solution into pslp_presolver_->sol->{x, y, z}.
+    // PSLP presolved min -c'x for a maximize problem, and its postsolve picks dual hand-overs by
+    // the sign of y and z in that minimization convention. The duals of max c'x are the negated
+    // duals of min -c'x, so flip them on the way in and back on the way out.
+    const f_t dual_sign = maximize_ ? f_t{-1} : f_t{1};
+    if (maximize_) {
+      for (auto& y : dual_solution) {
+        y = -y;
+      }
+      for (auto& z : reduced_costs) {
+        z = -z;
+      }
+    }
+
+    // PSLP postsolve reads from the passed-in host buffers and writes the uncrushed solution
+    // into pslp_presolver_->sol->{x, y, z}, which it allocates on the first call.
     postsolve(pslp_presolver_, primal_solution.data(), dual_solution.data(), reduced_costs.data());
 
     auto uncrushed_sol = pslp_presolver_->sol;
-    const int n_cols   = uncrushed_sol->dim_x;
-    const int n_rows   = uncrushed_sol->dim_y;
+    cuopt_expects(uncrushed_sol != nullptr,
+                  error_type_t::OutOfMemoryError,
+                  "PSLP postsolve failed to allocate the postsolved solution");
+    const int n_cols = uncrushed_sol->dim_x;
+    const int n_rows = uncrushed_sol->dim_y;
 
     primal_solution.assign(uncrushed_sol->x, uncrushed_sol->x + n_cols);
-    dual_solution.assign(uncrushed_sol->y, uncrushed_sol->y + n_rows);
-    reduced_costs.assign(uncrushed_sol->z, uncrushed_sol->z + n_cols);
+    dual_solution.resize(n_rows);
+    reduced_costs.resize(n_cols);
+    for (int i = 0; i < n_rows; ++i) {
+      dual_solution[i] = dual_sign * uncrushed_sol->y[i];
+    }
+    for (int j = 0; j < n_cols; ++j) {
+      reduced_costs[j] = dual_sign * uncrushed_sol->z[j];
+    }
   } else {
     cuopt_expects(
       false, error_type_t::ValidationError, "PSLP postsolve only supports double precision");
@@ -1341,6 +1371,7 @@ void third_party_presolve_t<i_t, f_t>::undo_papilo(std::vector<f_t>& primal_solu
     reduced_sol.dual         = dual_solution;
     reduced_sol.reducedCosts = reduced_costs;
     reduced_sol.type         = papilo::SolutionType::kPrimalDual;
+    ignore_tiny_bound_changes(*papilo_post_solve_storage_);
   }
   papilo::Solution<f_t> full_sol;
 
@@ -1350,7 +1381,7 @@ void third_party_presolve_t<i_t, f_t>::undo_papilo(std::vector<f_t>& primal_solu
 
   bool is_optimal = false;
   auto status = post_solver.undo(reduced_sol, full_sol, *papilo_post_solve_storage_, is_optimal);
-  check_postsolve_status(status);
+  check_postsolve_status(status, dual_postsolve);
 
   primal_solution = std::move(full_sol.primal);
   dual_solution   = std::move(full_sol.dual);
@@ -1394,7 +1425,7 @@ void third_party_presolve_t<i_t, f_t>::uncrush_primal_solution(
 
   bool is_optimal = false;
   auto status = post_solver.undo(reduced_sol, full_sol, *papilo_post_solve_storage_, is_optimal);
-  if (check_postsolve) check_postsolve_status(status);
+  if (check_postsolve) check_postsolve_status(status, false);
   full_primal = std::move(full_sol.primal);
 }
 
@@ -1770,8 +1801,10 @@ void third_party_presolve_t<i_t, f_t>::crush_primal_dual_solution_pslp(
   }
 
   if constexpr (std::is_same_v<f_t, double>) {
-    const size_t n_cols_original  = pslp_presolver_->sol->dim_x;
-    const size_t n_rows_original  = pslp_presolver_->sol->dim_y;
+    // pslp_presolver_->sol is only allocated by the first postsolve call, so take the original
+    // dimensions from the presolve stats.
+    const size_t n_cols_original  = pslp_presolver_->stats->n_cols_original;
+    const size_t n_rows_original  = pslp_presolver_->stats->n_rows_original;
     const size_t n_cols_presolved = pslp_presolver_->stats->n_cols_reduced;
     const size_t n_rows_presolved = pslp_presolver_->stats->n_rows_reduced;
     cuopt_expects(x_original.size() == n_cols_original,

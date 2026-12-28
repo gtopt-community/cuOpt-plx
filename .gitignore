@@ -16,6 +16,8 @@ __pycache__
 *.swp
 *.pytest_cache
 *.manifest
+# slow test tier case lists (cpp/tests/slow/README.md)
+!cpp/tests/slow/*.manifest
 *.spec
 .nfs*
 .clangd

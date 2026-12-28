@@ -1,0 +1,15 @@
+# Slow tier: the 168 h PCP week of the Chilean SEN (CEN public data), LPs of the gtopt
+# unit-commitment flow. Data: gtopt-community/gtopt-cases release solver-tests-pcp-week-1
+# (solver_tests/pcp_week/README.md there: case, source, generation). See README.md here.
+source https://github.com/gtopt-community/gtopt-cases/releases/download/solver-tests-pcp-week-1 solver-tests-pcp-week-1
+# gtopt's cuOpt settings (plugins/cuopt): barrier, no crossover, 2 CPU threads, tolerances 1e-6.
+# No time limit: the wall time is logged, never a pass condition.
+options --method 3 --presolve 0 --crossover false --num-cpu-threads 2 --absolute-primal-tolerance 1e-6 --relative-gap-tolerance 1e-6
+# case <name> <file> <file sha256> <mps sha256> <expect> <reference objective> <relative tolerance>
+# references: HiGHS dse.5 basic solutions (open source; manifest.json of the release); cuOpt
+# agreement measured in README.md. expect "solution": the barrier ends Optimal, or Suboptimal when
+# the iterations near the optimum lose accuracy and an iterate within the relaxed tolerances is
+# returned (termination status Optimal in the API, so what gtopt sees); the objective check against
+# the reference decides.
+case relaxation pcp_week_relaxation.mps.xz 8ba7d77f980b5ad41180980331543af0ef03c96286e0e8ba66c8e7c9c42b2dcb 0591c5924bd0989b46e5cdeb7c91028401210338a96a2ec47d066d4de5ec51cd solution 959789.547265 1e-5
+case verify_r1 pcp_week_verify_r1.mps.xz 9d1570926bf57340be5e8b3603745a395eb6b9502d1b2cec7f46b6f07220c0ba a24976570cc7d94ae695b04077ba09b583ccf1ce3f8f1e5cf5222251185df9e8 solution 960704.414157 1e-5

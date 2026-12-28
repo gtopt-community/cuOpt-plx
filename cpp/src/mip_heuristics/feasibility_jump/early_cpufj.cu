@@ -24,11 +24,13 @@ early_cpufj_t<i_t, f_t>::early_cpufj_t(
   const optimization_problem_t<i_t, f_t>& op_problem,
   const typename mip_solver_settings_t<i_t, f_t>::tolerances_t& tolerances,
   early_incumbent_callback_t<f_t> incumbent_callback,
-  uint64_t seed)
+  uint64_t seed,
+  bool lp_relaxation)
   : early_heuristic_t<i_t, f_t, early_cpufj_t<i_t, f_t>>(op_problem, std::move(incumbent_callback)),
     problem_ptr_(&op_problem),
     tolerances_(tolerances),
-    seed_(seed)
+    seed_(seed),
+    lp_relaxation_(lp_relaxation)
 {
 }
 
@@ -41,7 +43,7 @@ early_cpufj_t<i_t, f_t>::~early_cpufj_t()
 template <typename i_t, typename f_t>
 void early_cpufj_t<i_t, f_t>::start(int n_lanes,
                                     bool low_latency,
-                                    const std::vector<f_t>& incumbent_assignment)
+                                    const std::vector<std::vector<f_t>>& seeds)
 {
   const bool threaded = !omp_in_parallel();
   // 1: presolve, 1: early GPU FJ, 1: early CPU FJ
@@ -60,9 +62,10 @@ void early_cpufj_t<i_t, f_t>::start(int n_lanes,
       ? 1
       : std::clamp(
           n_lanes, 1, std::max(1, omp_get_num_threads() - CUOPT_MIP_EARLY_CPUFJ_RESERVED_THREADS));
-  cuopt_assert(incumbent_assignment.empty() ||
-                 incumbent_assignment.size() == (size_t)this->problem_ptr_->get_n_variables(),
-               "incumbent assignment size mismatch");
+  for (const auto& seed : seeds) {
+    cuopt_assert(seed.size() == (size_t)this->problem_ptr_->get_n_variables(),
+                 "seed size mismatch");
+  }
   cuopt::splitmix64_t seed_rng(seed_);
   const int64_t base_seed = seed_rng.next_i64();
   climbers_.resize(n_lanes);
@@ -77,7 +80,8 @@ void early_cpufj_t<i_t, f_t>::start(int n_lanes,
   // on.
   for (int k = 0; k < n_lanes; ++k) {
     fj_settings_t settings;
-    settings.seed = seed_rng.next_i32();
+    settings.seed              = seed_rng.next_i32();
+    settings.cpu_lp_relaxation = lp_relaxation_;
     if (k == 0) {
       climbers_[0] = init_fj_cpu_from_optimization_problem(
         *this->problem_ptr_, tolerances_, preemption_flag_, settings);
@@ -85,9 +89,9 @@ void early_cpufj_t<i_t, f_t>::start(int n_lanes,
       climbers_[k] = init_fj_cpu_clone(*climbers_[0], preemption_flag_, settings);
     }
     climbers_[k]->low_latency   = low_latency;
-    const bool incumbent_seeded = !incumbent_assignment.empty() && (n_lanes == 1 || k % 2 == 1);
+    const bool incumbent_seeded = !seeds.empty() && (n_lanes == 1 || k % 2 == 1);
     if (incumbent_seeded) {
-      climbers_[k]->h_assignment = incumbent_assignment;
+      climbers_[k]->h_assignment = seeds[(k / 2) % seeds.size()];
       recompute_lhs(*climbers_[k]);
       climbers_[k]->h_best_assignment = climbers_[k]->h_assignment;
     }

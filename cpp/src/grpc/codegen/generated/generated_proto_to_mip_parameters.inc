@@ -55,6 +55,12 @@
   if (pb_settings.has_strong_branching_simplex_iteration_limit()) {
     settings.set_parameter("mip_strong_branching_simplex_iteration_limit", static_cast<i_t>(pb_settings.strong_branching_simplex_iteration_limit()));
   }
+  if (pb_settings.has_strong_branching_total_iteration_limit()) {
+    settings.set_parameter("mip_strong_branching_total_iteration_limit", static_cast<i_t>(pb_settings.strong_branching_total_iteration_limit()));
+  }
+  if (pb_settings.has_reliability_branching_iteration_limit()) {
+    settings.set_parameter("mip_reliability_branching_iteration_limit", static_cast<i_t>(pb_settings.reliability_branching_iteration_limit()));
+  }
   if (pb_settings.has_max_cut_passes()) {
     settings.set_parameter("mip_cut_passes", static_cast<i_t>(pb_settings.max_cut_passes()));
   }
@@ -148,4 +154,7 @@
   }
   if (pb_settings.has_papilo_probing_max_badgesize()) {
     settings.set_parameter("mip_hyper_heuristic_papilo_probing_max_badgesize", static_cast<i_t>(pb_settings.papilo_probing_max_badgesize()));
+  }
+  if (pb_settings.has_root_bounds_max_rounds()) {
+    settings.set_parameter("mip_hyper_heuristic_root_bounds_max_rounds", static_cast<i_t>(pb_settings.root_bounds_max_rounds()));
   }

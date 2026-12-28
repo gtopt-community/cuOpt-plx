@@ -25,6 +25,14 @@ the first limit (iteration or time) is hit.
 .. note:: By default there is no time limit. So cuOpt will run until it finds an optimal solution,
    or proves the problem is infeasible or unbounded.
 
+A GPU kernel that hangs cannot be stopped, and the solve that waits for it never returns. ``cuopt_cli``
+then ends the process, with exit code 75, a message and no solution, when the GPU has not finished the
+work it had within 60 seconds after the time limit. The environment variable ``CUOPT_EXIT_IF_GPU_STUCK``
+changes these seconds; 0 turns it off. For MIP solves through the library the same happens only if that
+variable is set, because it ends the calling process. Without it ``cuOptSolve`` does not return in
+that case, and no status is available: a caller that must go on has to run the solve in a process of
+its own.
+
 
 
 Log to Console
@@ -315,6 +323,26 @@ Strong Branching Simplex Iteration Limit
 Reducing this value speeds up strong branching at the cost of less accurate candidate evaluations.
 
 .. note:: The default value is ``-1`` (choose the iteration limit automatically).
+
+Strong Branching Total Iteration Limit
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``CUOPT_MIP_STRONG_BRANCHING_TOTAL_ITERATION_LIMIT`` limits the simplex iterations of all strong branching LPs at the root together.
+The fractional variables are ordered by an estimate from a single simplex pivot, and the best get their LPs first. The variables that are left when the limit is reached keep their estimate.
+It does not apply to the trial LPs in the tree, see the next setting.
+The limit counts iterations, not seconds, so the result does not depend on the speed of the machine or the number of threads.
+Set this value to 0 to use the estimates only.
+
+.. note:: The default value is ``-1`` (no limit).
+
+Reliability Branching Iteration Limit
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``CUOPT_MIP_RELIABILITY_BRANCHING_ITERATION_LIMIT`` limits the simplex iterations of the trial LPs that reliability branching solves in the tree.
+They can use this number plus half of the simplex iterations of the node LPs. The iterations of the root LP do not count.
+A small value helps when the solver stays in the first nodes for long. It makes the choice of the branching variables less accurate.
+
+.. note:: The default value is ``-1`` (automatic: 100000 plus half of all simplex iterations of branch and bound, the root LP included).
 
 MIP Determinism Mode
 ^^^^^^^^^^^^^^^^^^^^^

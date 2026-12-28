@@ -9,12 +9,17 @@
 #include <cuopt/export.hpp>
 #include <cuopt/mathematical_optimization/solve_remote.hpp>
 
+#include <barrier/validate_tolerances.hpp>
 #include <linear_algebra/sort_csr.cuh>
+#include <math_optimization/finite_result.cuh>
 #include <mip_heuristics/feasibility_jump/early_cpufj.cuh>
 #include <mip_heuristics/feasibility_jump/early_gpufj.cuh>
+#include <mip_heuristics/final_point_check.cuh>
+#include <mip_heuristics/known_point.cuh>
 #include <mip_heuristics/lns/thread_budget.hpp>
 #include <mip_heuristics/mip_constants.hpp>
 #include <mip_heuristics/mip_scaling_strategy.cuh>
+#include <mip_heuristics/point_repair.cuh>
 #include <mip_heuristics/presolve/presolve_budget_policy.hpp>
 #include <mip_heuristics/presolve/semi_continuous.cuh>
 #include <mip_heuristics/presolve/third_party_presolve.hpp>
@@ -29,8 +34,10 @@
 #include <pdlp/utilities/problem_checking.cuh>
 #include <pdlp/utils.cuh>
 #include <utilities/copy_helpers.hpp>
+#include <utilities/gpu_context.hpp>
 #include <utilities/logger.hpp>
 #include <utilities/scope_guard.hpp>
+#include <utilities/stuck_gpu_guard.hpp>
 #include <utilities/version_info.hpp>
 
 #include <cuopt/mathematical_optimization/backend_selection.hpp>
@@ -63,12 +70,15 @@
 
 #include <rmm/cuda_stream.hpp>
 
+#include <thrust/logical.h>
+
 #include <cuda_profiler_api.h>
 #include <omp.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <mutex>
 #include <sstream>
 
@@ -86,6 +96,20 @@ static void init_handler(const raft::handle_t* handle_ptr)
   RAFT_CUSPARSE_TRY(raft::sparse::detail::cusparsesetpointermode(handle_ptr->get_cusparse_handle(),
                                                                  CUSPARSE_POINTER_MODE_DEVICE,
                                                                  handle_ptr->get_stream().get()));
+}
+
+// Result of a problem that was decided without a solution. The bound follows from the verdict: the
+// objective of an infeasible problem is +inf for a minimization, that of an unbounded one -inf, and
+// -inf is also the only valid bound when it is not known which of the two holds.
+template <typename i_t, typename f_t>
+static mip_solution_t<i_t, f_t> solution_without_point(
+  mip_termination_status_t status, const optimization_problem_t<i_t, f_t>& op_problem)
+{
+  const f_t worst = op_problem.get_sense() ? -std::numeric_limits<f_t>::infinity()
+                                           : std::numeric_limits<f_t>::infinity();
+  solver_stats_t<i_t, f_t> stats;
+  stats.set_solution_bound(status == mip_termination_status_t::Infeasible ? worst : -worst);
+  return mip_solution_t<i_t, f_t>(status, stats, op_problem.get_handle_ptr()->get_stream());
 }
 
 template <typename f_t>
@@ -113,6 +137,18 @@ static void invoke_solution_callbacks(
   }
 }
 
+// Early incumbent pools only accept improvements, so evicting the oldest always keeps the best.
+constexpr size_t max_early_incumbents = 5;
+
+static bool any_get_solution_callback(
+  const std::vector<internals::base_solution_callback_t*>& mip_callbacks)
+{
+  return std::any_of(mip_callbacks.begin(), mip_callbacks.end(), [](auto* callback) {
+    return callback != nullptr &&
+           callback->get_type() == internals::base_solution_callback_type::GET_SOLUTION;
+  });
+}
+
 template <typename i_t, typename f_t>
 mip_solution_t<i_t, f_t> run_mip_solver(
   mip::problem_t<i_t, f_t>& problem,
@@ -120,7 +156,9 @@ mip_solution_t<i_t, f_t> run_mip_solver(
   timer_t& timer,
   f_t& initial_upper_bound,
   std::vector<f_t>& initial_incumbent_assignment,
+  size_t n_user_warmstarts,
   std::exception_ptr& task_exception,
+  bool& solved_by_full_reduction,
   std::unique_ptr<mip::mip_symmetry_t<i_t, f_t>> symmetry = nullptr)
 {
   try {
@@ -145,18 +183,34 @@ mip_solution_t<i_t, f_t> run_mip_solver(
     if (problem.empty) {
       mip::solution_t<i_t, f_t> solution(problem);
       problem.preprocess_problem();
+      const bool has_unbounded_column = thrust::any_of(
+        problem.handle_ptr->get_thrust_policy(),
+        thrust::make_counting_iterator(0),
+        thrust::make_counting_iterator(problem.n_variables),
+        [pb = problem.view()] __device__(i_t index) {
+          const auto bounds = pb.variable_bounds[index];
+          const f_t cost    = pb.objective_coefficients[index];
+          return cost != 0 && !isfinite(cost > 0 ? get_lower(bounds) : get_upper(bounds));
+        });
       thrust::for_each(
         problem.handle_ptr->get_thrust_policy(),
         thrust::make_counting_iterator(0),
         thrust::make_counting_iterator(problem.n_variables),
         [sol = solution.assignment.data(), pb = problem.view()] __device__(i_t index) {
           auto bounds = pb.variable_bounds[index];
-          sol[index] = pb.objective_coefficients[index] > 0 ? get_lower(bounds) : get_upper(bounds);
+          sol[index]  = mip::best_value_without_rows(
+            pb.objective_coefficients[index], get_lower(bounds), get_upper(bounds));
         });
       problem.post_process_solution(solution);
       solution.compute_objective();  // just to ensure h_user_obj is set
       auto stats = solver_stats_t<i_t, f_t>{};
       stats.set_solution_bound(solution.get_user_objective());
+      if (has_unbounded_column) {
+        CUOPT_LOG_INFO("A column that is in no row improves the objective without limit");
+        solution.set_relaxation_unbounded();
+        stats.set_solution_bound(problem.maximize ? std::numeric_limits<f_t>::infinity()
+                                                  : -std::numeric_limits<f_t>::infinity());
+      }
       // log the objective for scripts which need it
       for (auto callback : settings.get_mip_callbacks()) {
         if (callback->get_type() == internals::base_solution_callback_type::GET_SOLUTION) {
@@ -168,6 +222,10 @@ mip_solution_t<i_t, f_t> run_mip_solver(
           user_bound_vec[0]     = stats.get_solution_bound();
           if (problem.has_papilo_presolve_data()) {
             problem.papilo_uncrush_assignment(temp_sol.assignment);
+          }
+          const auto& is_accepted = problem.presolve_data.original_point_is_accepted;
+          if (is_accepted && !is_accepted(temp_sol.assignment, temp_sol.handle_ptr->get_stream())) {
+            continue;
           }
           std::vector<f_t> user_assignment_vec(temp_sol.assignment.size());
           raft::copy(user_assignment_vec.data(),
@@ -206,6 +264,16 @@ mip_solution_t<i_t, f_t> run_mip_solver(
     scaled_problem.related_vars_time_limit = settings.heuristic_params.related_vars_time_limit;
     const i_t n_vars_before                = scaled_problem.n_variables;
     mip::trivial_presolve(scaled_problem, /*remap_cache_ids=*/true);
+    if (scaled_problem.presolve_data.removed_violated_row) {
+      return solution_without_point(mip_termination_status_t::Infeasible,
+                                    *problem.original_problem_ptr);
+    }
+    if (!std::isfinite(scaled_problem.presolve_data.objective_offset)) {
+      // Whether the other rows have a feasible point is not known
+      CUOPT_LOG_INFO("A column that is in no row improves the objective without limit");
+      return solution_without_point(mip_termination_status_t::UnboundedOrInfeasible,
+                                    *problem.original_problem_ptr);
+    }
 
 #ifdef DETECT_SYMMETRY_BEFORE_PRESOLVE
     // Trivial presolve may remove unused variables and renumber the remaining ones.
@@ -272,12 +340,17 @@ mip_solution_t<i_t, f_t> run_mip_solver(
                            settings.determinism_mode != CUOPT_MODE_DETERMINISTIC &&
                            problem.original_problem_ptr->get_n_integers() > 0;
     if (run_early_cpufj) {
-      auto* presolver_ptr = problem.presolve_data.papilo_presolve_ptr;
-      auto mip_callbacks  = settings.get_mip_callbacks();
+      auto* presolver_ptr                  = problem.presolve_data.papilo_presolve_ptr;
+      auto mip_callbacks                   = settings.get_mip_callbacks();
+      const bool has_get_solution_callback = any_get_solution_callback(mip_callbacks);
       f_t no_bound = problem.presolve_data.objective_scaling_factor >= 0 ? (f_t)-1e20 : (f_t)1e20;
+      const i_t papilo_num_original_vars = problem.get_papilo_original_num_variables();
       auto incumbent_callback =
         [presolver_ptr,
+         is_accepted = problem.presolve_data.original_point_is_accepted,
+         device_id   = problem.handle_ptr->get_device(),
          mip_callbacks,
+         has_get_solution_callback,
          no_bound,
          has_semi_continuous_callback_translation =
            mip_solver_settings_accessor<i_t, f_t>::has_semi_continuous_callback_translation(
@@ -285,8 +358,8 @@ mip_solution_t<i_t, f_t> run_mip_solver(
          semi_continuous_original_num_variables =
            mip_solver_settings_accessor<i_t, f_t>::get_semi_continuous_original_num_variables(
              settings),
-         ctx_ptr                  = &solver.context,
-         papilo_num_original_vars = problem.get_papilo_original_num_variables(),
+         ctx_ptr = &solver.context,
+         papilo_num_original_vars,
          &papilo_callback_mutex,
          &papilo_best_solver_obj,
          &timer](f_t solver_obj,
@@ -296,18 +369,25 @@ mip_solution_t<i_t, f_t> run_mip_solver(
           std::lock_guard<std::mutex> lock(papilo_callback_mutex);
           if (solver_obj >= papilo_best_solver_obj) { return; }
           papilo_best_solver_obj = solver_obj;
-
-          std::vector<f_t> user_assignment;
-          presolver_ptr->uncrush_primal_solution(assignment, user_assignment);
-          cuopt_assert(user_assignment.size() == (size_t)papilo_num_original_vars, "Size mismatch");
-          ctx_ptr->initial_incumbent_assignment        = user_assignment;
-          ctx_ptr->initial_upper_bound                 = user_obj;
-          ctx_ptr->initial_incumbent_from_papilo_model = true;
+          auto& incumbents       = ctx_ptr->papilo_model_incumbents;
+          if (incumbents.size() == max_early_incumbents) { incumbents.pop_front(); }
+          incumbents.push_back({user_obj, assignment});
           CUOPT_LOG_INFO(
             "New solution from early primal heuristics (%s). Objective %+.6e. Time %.3f",
             heuristic_name,
             user_obj,
             timer.elapsed_time());
+          if (!has_get_solution_callback) { return; }
+
+          std::vector<f_t> user_assignment;
+          presolver_ptr->uncrush_primal_solution(assignment, user_assignment);
+          cuopt_assert(user_assignment.size() == (size_t)papilo_num_original_vars, "Size mismatch");
+          if (is_accepted) {
+            RAFT_CUDA_TRY(cudaSetDevice(device_id));
+            const raft::handle_t handle{};
+            const auto stream = handle.get_stream();
+            if (!is_accepted(cuopt::device_copy(user_assignment, stream), stream)) { return; }
+          }
           invoke_solution_callbacks(mip_callbacks,
                                     has_semi_continuous_callback_translation,
                                     semi_continuous_original_num_variables,
@@ -325,12 +405,28 @@ mip_solution_t<i_t, f_t> run_mip_solver(
         *problem.original_problem_ptr,
         settings.get_tolerances(),
         incumbent_callback,
-        mip::derive_seed(solver.context.base_seed, mip::rng_id_t::early_cpufj));
-      std::vector<f_t> papilo_incumbent;
+        mip::derive_seed(solver.context.base_seed, mip::rng_id_t::early_cpufj),
+        settings.submip_params.cpufj_lp_relaxation);
+      const auto stream = problem.handle_ptr->get_stream();
+      std::vector<std::vector<f_t>> papilo_seeds;
+      cuopt_assert(n_user_warmstarts <= settings.initial_solutions.size(), "");
+      papilo_seeds.reserve(n_user_warmstarts + 1);
+      // pass the best incumbent found by the previous CPUFJ portfolio
       if (!solver.context.initial_incumbent_assignment.empty()) {
-        presolver_ptr->crush_primal_solution(*problem.original_problem_ptr,
-                                             solver.context.initial_incumbent_assignment,
-                                             papilo_incumbent);
+        std::vector<f_t> crushed;
+        presolver_ptr->crush_primal_solution(
+          *problem.original_problem_ptr, solver.context.initial_incumbent_assignment, crushed);
+        papilo_seeds.push_back(std::move(crushed));
+      }
+      // pass crushed warmstart solutions if any, even if slightly infeasible,
+      // the hope is that CPUFJ repairs them
+      for (size_t i = 0; i < n_user_warmstarts; ++i) {
+        const auto& initial_solution = settings.initial_solutions[i];
+        cuopt_assert(initial_solution->size() == (size_t)papilo_num_original_vars, "");
+        std::vector<f_t> crushed;
+        presolver_ptr->crush_primal_solution(
+          *problem.original_problem_ptr, cuopt::host_copy(*initial_solution, stream), crushed);
+        papilo_seeds.push_back(std::move(crushed));
       }
       // Convert initial_upper_bound from user-space to the CPUFJ's solver-space (papilo-presolved).
       // problem.get_solver_obj_from_user_obj uses the papilo offset/scale (matching the CPUFJ).
@@ -342,7 +438,7 @@ mip_solution_t<i_t, f_t> run_mip_solver(
                                                            0,
                                                            early_structural ? 1 : 0),
                          false,
-                         papilo_incumbent);
+                         papilo_seeds);
       solver.context.early_cpufj_ptr = early_cpufj.get();
       CUOPT_LOG_DEBUG("Started early CPUFJ on papilo-presolved problem during cuOpt presolve");
 
@@ -371,10 +467,21 @@ mip_solution_t<i_t, f_t> run_mip_solver(
 
     auto sol = presolved_sol.get_solution(
       is_feasible_on_presolved || is_feasible_on_original, solver.get_solver_stats(), false);
+    solved_by_full_reduction =
+      scaled_problem.empty && sol.get_termination_status() == mip_termination_status_t::Optimal;
 
     // Write back the (possibly updated) incumbent from the papilo-phase callback.
     initial_upper_bound          = solver.context.initial_upper_bound;
     initial_incumbent_assignment = solver.context.initial_incumbent_assignment;
+    // A callback got this point, so the solve can return it if the final one is beyond the limits
+    const auto& published      = solver.context.solution_publication.best_accepted();
+    const bool is_maximization = problem.presolve_data.objective_scaling_factor < 0;
+    if (published && (!std::isfinite(initial_upper_bound) ||
+                      (is_maximization ? published->user_objective > initial_upper_bound
+                                       : published->user_objective < initial_upper_bound))) {
+      initial_upper_bound          = published->user_objective;
+      initial_incumbent_assignment = published->assignment;
+    }
 
     int hidesol =
       std::getenv("CUOPT_MIP_HIDE_SOLUTION") ? atoi(std::getenv("CUOPT_MIP_HIDE_SOLUTION")) : 0;
@@ -395,6 +502,7 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
 {
   try {
     mip_solver_settings_t<i_t, f_t> settings(settings_const);
+    barrier::validate_barrier_tolerances(settings);
     cuopt_expects(std::isfinite(settings.tolerances.absolute_tolerance) &&
                     settings.tolerances.absolute_tolerance > f_t(0) &&
                     std::isfinite(settings.semi_continuous_big_m) &&
@@ -486,6 +594,7 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
         return callback != nullptr &&
                callback->get_type() == internals::base_solution_callback_type::SET_SOLUTION;
       });
+    const bool has_get_solution_callback = any_get_solution_callback(mip_callbacks);
 
     if (!run_presolve) { CUOPT_LOG_INFO("Presolve is disabled, skipping"); }
 
@@ -497,7 +606,7 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
       f_t user_obj;
       std::vector<f_t> assignment;
     };
-    std::vector<early_incumbent_entry_t> early_incumbent_pool;
+    std::deque<early_incumbent_entry_t> early_incumbent_pool;
 
     // Track best incumbent found during presolve (shared across CPU and GPU FJ).
     // The CPU and GPU heuristics can use differently scaled solver spaces, so compare their
@@ -542,6 +651,7 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
        &early_callback_mutex,
        &timer,
        objective_sense,
+       has_get_solution_callback,
        mip_callbacks = settings.get_mip_callbacks(),
        has_semi_continuous_callback_translation =
          mip_solver_settings_accessor<i_t, f_t>::has_semi_continuous_callback_translation(settings),
@@ -556,11 +666,15 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
         early_best_user_score.store(objective);
         early_best_user_obj        = user_obj;
         early_best_user_assignment = assignment;
+        if (early_incumbent_pool.size() == max_early_incumbents) {
+          early_incumbent_pool.pop_front();
+        }
         early_incumbent_pool.push_back({user_obj, assignment});
         CUOPT_LOG_INFO("New solution from early primal heuristics (%s). Objective %+.6e. Time %.3f",
                        heuristic_name,
                        user_obj,
                        timer.elapsed_time());
+        if (!has_get_solution_callback) { return; }
         auto user_assignment = assignment;
         invoke_solution_callbacks(mip_callbacks,
                                   has_semi_continuous_callback_translation,
@@ -588,16 +702,26 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
         op_problem,
         settings.get_tolerances(),
         early_fj_callback,
-        mip::derive_seed(early_fj_base_seed, mip::rng_id_t::early_cpufj));
+        mip::derive_seed(early_fj_base_seed, mip::rng_id_t::early_cpufj),
+        settings.submip_params.cpufj_lp_relaxation);
       // Both are built from the same op_problem, so the probe's threshold needs no conversion.
       if (pre_solve_heuristics && pre_solve_heuristics->solution_found()) {
         early_cpufj->set_best_objective(pre_solve_heuristics->get_best_objective());
+      }
+      std::vector<std::vector<f_t>> warmstarts;
+      warmstarts.reserve(settings.initial_solutions.size());
+      for (const auto& initial_solution : settings.initial_solutions) {
+        if (initial_solution->size() != (size_t)op_problem.get_n_variables()) { continue; }
+        warmstarts.push_back(
+          cuopt::host_copy(*initial_solution, op_problem.get_handle_ptr()->get_stream()));
       }
       // Reserve Papilo's arena as well as the GPU and structural heuristic workers.
       early_cpufj->start(mip::presolve_early_worker_budget(omp_get_num_threads(),
                                                            CUOPT_MIP_PAPILO_THREAD_LIMIT,
                                                            gpufj_workers,
-                                                           early_structural ? 1 : 0));
+                                                           early_structural ? 1 : 0),
+                         false,
+                         warmstarts);
       CUOPT_LOG_DEBUG("Started early CPUFJ on original problem with %d lanes",
                       early_cpufj->lane_count());
     }
@@ -630,14 +754,14 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
 
     // Check for crossing bounds. Return infeasible if there are any
     if (problem_checking_t<i_t, f_t>::has_crossing_bounds(op_problem)) {
-      return mip_solution_t<i_t, f_t>(mip_termination_status_t::Infeasible,
-                                      solver_stats_t<i_t, f_t>{},
-                                      op_problem.get_handle_ptr()->get_stream());
+      return solution_without_point(mip_termination_status_t::Infeasible, op_problem);
     }
 
+    rmm::device_uvector<f_t> row_scale(0, op_problem.get_handle_ptr()->get_stream());
     if (settings.mip_scaling != CUOPT_MIP_SCALING_OFF) {
       mip::mip_scaling_strategy_t<i_t, f_t> scaling(op_problem);
       scaling.scale_problem(settings.mip_scaling != CUOPT_MIP_SCALING_NO_OBJECTIVE);
+      row_scale = std::move(scaling.row_scale());
     }
     double presolve_time = 0.0;
     std::unique_ptr<mip::third_party_presolve_t<i_t, f_t>> presolver;
@@ -653,6 +777,210 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
       CUOPT_LOG_DEBUG("Started early GPUFJ during presolve");
       if (early_structural) { early_structural->start(); }
     }
+
+    const size_t n_user_warmstarts = settings.initial_solutions.size();
+    const decltype(problem.presolve_data.original_point_is_accepted) original_point_is_accepted =
+      [&op_problem,
+       &row_scale,
+       rows_may_be_scaled = settings.mip_scaling != CUOPT_MIP_SCALING_OFF,
+       tolerances         = settings.tolerances](const rmm::device_uvector<f_t>& point,
+                                         cuda::stream_ref stream) {
+        const auto worst = mip::worst_point_violation(
+          op_problem, row_scale, rows_may_be_scaled, point, tolerances, stream);
+        if (worst.exceeds_limit()) {
+          mip::log_point_beyond_limits("An incumbent that is not passed on", op_problem, worst);
+        }
+        return !worst.exceeds_limit();
+      };
+    const auto stop_early_heuristics = [&]() {
+      if (early_gpufj) { early_gpufj->request_stop(); }
+      if (early_cpufj) { early_cpufj->request_stop(); }
+      if (early_structural) { early_structural->request_stop(); }
+      if (early_gpufj) {
+        early_gpufj->stop();
+        if (early_gpufj->solution_found()) {
+          CUOPT_LOG_DEBUG("Early GPU FJ found incumbent with objective %.6e during presolve",
+                          early_gpufj->get_best_objective());
+        }
+        early_gpufj.reset();  // Free GPU memory
+      }
+
+      if (early_cpufj) {
+        early_cpufj->stop();
+        if (early_cpufj->solution_found()) {
+          CUOPT_LOG_DEBUG(
+            "Early CPUFJ (original) found incumbent with objective %.6e during presolve",
+            early_cpufj->get_best_objective());
+        }
+        early_cpufj.reset();
+      }
+
+      if (early_structural) {
+        early_structural->stop();
+        if (early_structural->solution_found()) {
+          CUOPT_LOG_DEBUG(
+            "Early structural heuristic (original) found incumbent with objective %.6e "
+            "during presolve",
+            early_structural->get_best_objective());
+        }
+        early_structural.reset();
+      }
+    };
+    // Call it when the early heuristics have stopped
+    const auto drop_rejected_early_points = [&]() {
+      // Only a point that the solve can return may cut off others
+      auto early_accepted = mip::accepted_incumbents(
+        early_incumbent_pool,
+        [](const std::vector<f_t>& assignment) { return assignment; },
+        original_point_is_accepted,
+        op_problem.get_handle_ptr()->get_stream());
+      if (early_accepted.empty()) {
+        early_best_user_obj = std::numeric_limits<f_t>::infinity();
+        early_best_user_assignment.clear();
+      } else {
+        early_best_user_obj        = early_accepted.back().user_obj;
+        early_best_user_assignment = std::move(early_accepted.back().assignment);
+      }
+    };
+
+    // Return an original-space candidate if it is better than what the solver-space pipeline
+    // returned (or if the pipeline returned no feasible solution at all). The early heuristic
+    // incumbent may not survive the presolve crush. The user MIP starts are only added to the
+    // population by add_user_given_solutions, which the time limit can stop before it starts or
+    // partway through, and which deterministic mode does not call. So the starts are evaluated
+    // here when the result has no point, whatever the reason: the point was beyond the limits, or a
+    // feasible start disproves the verdict. They are too when the time limit was reached and the
+    // result is not optimal.
+    const auto return_better_known_point =
+      [&](mip_solution_t<i_t, f_t>& sol, bool relaxation_unbounded, double total_presolve_time) {
+        const auto pipeline_status = sol.get_termination_status();
+        const bool evaluate_user_starts =
+          sol.get_solution().is_empty() ||
+          (timer.check_time_limit() && pipeline_status == mip_termination_status_t::FeasibleFound);
+        const bool is_maximization = op_problem.get_sense();
+        std::optional<mip::problem_t<i_t, f_t>> full_problem;
+        if (!early_best_user_assignment.empty() &&
+            mip::improves_on_solution(early_best_user_obj, sol, is_maximization)) {
+          full_problem.emplace(op_problem, settings.get_tolerances());
+          if (mip::use_original_space_solution_if_better(*full_problem,
+                                                         early_best_user_assignment,
+                                                         is_maximization,
+                                                         f_t{0},
+                                                         total_presolve_time,
+                                                         relaxation_unbounded,
+                                                         original_point_is_accepted,
+                                                         sol)) {
+            CUOPT_LOG_DEBUG("Using early heuristic incumbent (objective %g)", early_best_user_obj);
+          }
+        }
+        std::optional<size_t> returned_user_start;
+        for (size_t k = 0; evaluate_user_starts && k < n_user_warmstarts; ++k) {
+          const auto& start = *settings.initial_solutions[k];
+          if (!full_problem) { full_problem.emplace(op_problem, settings.get_tolerances()); }
+          // A start the solve already used can come back with an objective that differs only by
+          // round-off, so require an improvement beyond the MIP gap tolerances.
+          const f_t min_improvement =
+            std::max(settings.tolerances.absolute_mip_gap,
+                     settings.tolerances.relative_mip_gap * std::abs(sol.get_objective_value()));
+          if (mip::use_original_space_solution_if_better(*full_problem,
+                                                         start,
+                                                         is_maximization,
+                                                         min_improvement,
+                                                         total_presolve_time,
+                                                         relaxation_unbounded,
+                                                         original_point_is_accepted,
+                                                         sol)) {
+            returned_user_start = k;
+          }
+        }
+        // Early heuristic incumbents reached the get-solution callbacks when they were found. A
+        // start returned here improves on every solution the solve reported, so report it too.
+        if (returned_user_start) {
+          CUOPT_LOG_INFO("Returning user-provided initial MIP solution %zu. Objective %+.6e",
+                         *returned_user_start,
+                         sol.get_objective_value());
+        }
+        if (returned_user_start && has_get_solution_callback) {
+          auto user_assignment =
+            cuopt::host_copy(sol.get_solution(), op_problem.get_handle_ptr()->get_stream());
+          invoke_solution_callbacks(
+            mip_callbacks,
+            mip_solver_settings_accessor<i_t, f_t>::has_semi_continuous_callback_translation(
+              settings),
+            mip_solver_settings_accessor<i_t, f_t>::get_semi_continuous_original_num_variables(
+              settings),
+            sol.get_objective_value(),
+            user_assignment,
+            no_bound);
+        }
+      };
+
+    const auto finish = [&](mip_solution_t<i_t, f_t> sol) -> mip_solution_t<i_t, f_t> {
+      // Strip auxiliary binary variables that were injected by SC reformulation.
+      // The caller only knows about the original n_orig_before_sc variables.
+      if (has_semi_continuous &&
+          sol.get_solution().size() > static_cast<size_t>(n_orig_before_sc)) {
+        sol.get_solution().resize(n_orig_before_sc, op_problem.get_handle_ptr()->get_stream());
+      }
+
+      if (has_semi_continuous &&
+          (sol.get_termination_status() == mip_termination_status_t::FeasibleFound ||
+           sol.get_termination_status() == mip_termination_status_t::Optimal)) {
+        auto host_solution =
+          cuopt::host_copy(sol.get_solution(), op_problem.get_handle_ptr()->get_stream());
+        const f_t active_tol          = settings.tolerances.integrality_tolerance;
+        i_t num_active_fallback_big_m = 0;
+        std::string active_fallback_big_m_var_name;
+        for (i_t i = 0; i < static_cast<i_t>(sc_used_fallback_big_m.size()); ++i) {
+          if (!sc_used_fallback_big_m[i]) { continue; }
+          if (host_solution[i] >= settings.semi_continuous_big_m - active_tol) {
+            ++num_active_fallback_big_m;
+            if (active_fallback_big_m_var_name.empty()) {
+              if (i < static_cast<i_t>(original_variable_names.size()) &&
+                  !original_variable_names[i].empty()) {
+                active_fallback_big_m_var_name = original_variable_names[i];
+              } else {
+                active_fallback_big_m_var_name = "X" + std::to_string(i);
+              }
+            }
+          }
+        }
+        if (num_active_fallback_big_m > 0) {
+          std::ostringstream error_msg;
+          error_msg << "Semi-continuous variable " << active_fallback_big_m_var_name
+                    << " is at upper bound coming from big-M " << settings.semi_continuous_big_m
+                    << "; results may depend on artificial upper bound";
+          if (num_active_fallback_big_m > 1) {
+            error_msg << " " << (num_active_fallback_big_m - 1)
+                      << " additional semi-continuous variables are also at fallback big-M";
+          }
+          return mip_solution_t<i_t, f_t>{
+            cuopt::logic_error(error_msg.str(), cuopt::error_type_t::RuntimeError),
+            op_problem.get_handle_ptr()->get_stream()};
+        }
+      }
+
+      reject_non_finite_point(sol, op_problem.get_handle_ptr()->get_stream());
+      sol.log_detailed_summary();
+
+      if (settings.sol_file != "") {
+        CUOPT_LOG_INFO("Writing solution to file %s", settings.sol_file.c_str());
+        sol.write_to_sol_file(settings.sol_file, op_problem.get_handle_ptr()->get_stream());
+      }
+
+      return sol;
+    };
+
+    // Presolve proves something about the problem, but a point that is known to be feasible decides
+    // between unbounded and infeasible, and it contradicts infeasible
+    const auto verdict_of_presolve = [&](mip_termination_status_t status) {
+      stop_early_heuristics();
+      drop_rejected_early_points();
+      auto sol = solution_without_point(status, op_problem);
+      return_better_known_point(
+        sol, status != mip_termination_status_t::Infeasible, timer.elapsed_time());
+      return finish(std::move(sol));
+    };
 
     auto constexpr const dual_postsolve = false;
     if (run_presolve) {
@@ -698,19 +1026,13 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
         papilo_budget.papilo_max_badgesize);
 
       if (result.status == mip::third_party_presolve_status_t::INFEASIBLE) {
-        return mip_solution_t<i_t, f_t>(mip_termination_status_t::Infeasible,
-                                        solver_stats_t<i_t, f_t>{},
-                                        op_problem.get_handle_ptr()->get_stream());
+        return verdict_of_presolve(mip_termination_status_t::Infeasible);
       }
       if (result.status == mip::third_party_presolve_status_t::UNBNDORINFEAS) {
-        return mip_solution_t<i_t, f_t>(mip_termination_status_t::UnboundedOrInfeasible,
-                                        solver_stats_t<i_t, f_t>{},
-                                        op_problem.get_handle_ptr()->get_stream());
+        return verdict_of_presolve(mip_termination_status_t::UnboundedOrInfeasible);
       }
       if (result.status == mip::third_party_presolve_status_t::UNBOUNDED) {
-        return mip_solution_t<i_t, f_t>(mip_termination_status_t::Unbounded,
-                                        solver_stats_t<i_t, f_t>{},
-                                        op_problem.get_handle_ptr()->get_stream());
+        return verdict_of_presolve(mip_termination_status_t::Unbounded);
       }
       presolve_result_opt.emplace(std::move(result));
 
@@ -744,57 +1066,19 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
       }
     }
 
-    // Stop the early heuristics now that Papilo presolve is complete
-    if (early_gpufj) { early_gpufj->request_stop(); }
-    if (early_cpufj && run_presolve && presolve_result_opt.has_value()) {
-      early_cpufj->request_stop();
-    }
-    if (early_structural) { early_structural->request_stop(); }
-    if (early_gpufj) {
-      early_gpufj->stop();
-      if (early_gpufj->solution_found()) {
-        CUOPT_LOG_DEBUG("Early GPU FJ found incumbent with objective %.6e during presolve",
-                        early_gpufj->get_best_objective());
-      }
-      early_gpufj.reset();  // Free GPU memory
-    }
-
-    if (early_cpufj && run_presolve && presolve_result_opt.has_value()) {
-      early_cpufj->stop();
-      if (early_cpufj->solution_found()) {
-        CUOPT_LOG_DEBUG(
-          "Early CPUFJ (original) found incumbent with objective %.6e during presolve",
-          early_cpufj->get_best_objective());
-      }
-      early_cpufj.reset();
-    }
-
-    if (early_structural) {
-      early_structural->stop();
-      if (early_structural->solution_found()) {
-        CUOPT_LOG_DEBUG(
-          "Early structural heuristic (original) found incumbent with objective %.6e "
-          "during presolve",
-          early_structural->get_best_objective());
-      }
-      early_structural.reset();
-    }
+    stop_early_heuristics();
+    drop_rejected_early_points();
 
     // Add early-heuristic incumbents (original-space) to initial_solutions.
     // PaPILO crushing + validation happens downstream in add_user_given_solutions().
     if (!early_incumbent_pool.empty()) {
-      auto stream                           = op_problem.get_handle_ptr()->get_stream();
-      constexpr size_t max_early_incumbents = 5;
-      const size_t first_kept               = early_incumbent_pool.size() > max_early_incumbents
-                                                ? early_incumbent_pool.size() - max_early_incumbents
-                                                : 0;
-      for (size_t i = first_kept; i < early_incumbent_pool.size(); ++i) {
-        auto d = std::make_shared<rmm::device_uvector<f_t>>(
-          device_copy(early_incumbent_pool[i].assignment, stream));
+      auto stream = op_problem.get_handle_ptr()->get_stream();
+      for (const auto& entry : early_incumbent_pool) {
+        auto d = std::make_shared<rmm::device_uvector<f_t>>(device_copy(entry.assignment, stream));
         settings.initial_solutions.emplace_back(std::move(d));
       }
       CUOPT_LOG_DEBUG("Added %zu early-heuristic incumbents to initial solutions",
-                      early_incumbent_pool.size() - first_kept);
+                      early_incumbent_pool.size());
     }
 
     if (settings.user_problem_file != "") {
@@ -805,23 +1089,33 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
       CUOPT_LOG_INFO("Writing presolved problem to file: %s", settings.presolve_file.c_str());
       presolve_result_opt->reduced_problem.write_to_mps(settings.presolve_file);
     }
+    bool solved_by_full_reduction = false;
     // early_best_user_obj is in user-space.
     // run_mip_solver stores it in context.initial_upper_bound and converts to target spaces as
     // needed.
-    auto sol = run_mip_solver(problem,
+    problem.presolve_data.original_point_is_accepted = original_point_is_accepted;
+    auto sol                                         = run_mip_solver(problem,
                               settings,
                               timer,
                               early_best_user_obj,
                               early_best_user_assignment,
+                              n_user_warmstarts,
                               task_exception,
+                              solved_by_full_reduction,
                               std::move(symmetry));
 
     const f_t cuopt_presolve_time = sol.get_stats().presolve_time;
+    // Holds for the original problem as well, and the solutions built below do not know it
+    const bool relaxation_unbounded =
+      sol.get_termination_status() == mip_termination_status_t::Unbounded ||
+      sol.get_termination_status() == mip_termination_status_t::UnboundedOrInfeasible;
 
     if (run_presolve) {
-      auto status_to_skip = sol.get_termination_status() == mip_termination_status_t::TimeLimit ||
-                            sol.get_termination_status() == mip_termination_status_t::WorkLimit ||
-                            sol.get_termination_status() == mip_termination_status_t::Infeasible;
+      auto status_to_skip =
+        sol.get_termination_status() == mip_termination_status_t::TimeLimit ||
+        sol.get_termination_status() == mip_termination_status_t::WorkLimit ||
+        sol.get_termination_status() == mip_termination_status_t::Infeasible ||
+        sol.get_termination_status() == mip_termination_status_t::UnboundedOrInfeasible;
       auto primal_solution =
         cuopt::device_copy(sol.get_solution(), op_problem.get_handle_ptr()->get_stream());
       rmm::device_uvector<f_t> dual_solution(0, op_problem.get_handle_ptr()->get_stream());
@@ -847,108 +1141,51 @@ mip_solution_t<i_t, f_t> solve_mip_helper(
         full_sol.copy_new_assignment(
           cuopt::host_copy(primal_solution, op_problem.get_handle_ptr()->get_stream()));
         full_sol.compute_feasibility();
-        if (!full_sol.get_feasible()) {
-          CUOPT_LOG_WARN("The solution is not feasible after post solve");
-        }
 
         auto full_stats = sol.get_stats();
+        if (mip::has_variable_bounds_violation(
+              full_problem.handle_ptr, full_sol.assignment, &full_problem)) {
+          CUOPT_LOG_WARN("The solution violates the variable bounds after post solve");
+        } else if (solved_by_full_reduction && full_sol.get_feasible()) {
+          // Use the restored objective as the exact bound after complete reduction.
+          full_stats.set_solution_bound(full_sol.get_user_objective());
+        }
+
         // add third party presolve time to cuopt presolve time
         full_stats.presolve_time = cuopt_presolve_time + presolve_time;
 
         // FIXME:: reduced_solution.get_stats() is not correct, we need to compute the stats for
         // the full problem
         full_sol.post_process_completed = true;  // hack
-        sol                             = full_sol.get_solution(true, full_stats, false);
+        if (relaxation_unbounded) { full_sol.set_relaxation_unbounded(); }
+        sol = full_sol.get_solution(true, full_stats, false);
       }
     }
 
-    // Use the early heuristic OG-space incumbent if it is better than what the solver-space
-    // pipeline returned (or if the pipeline returned no feasible solution at all).
-    if (!early_best_user_assignment.empty()) {
-      bool sol_has_incumbent =
-        sol.get_termination_status() == mip_termination_status_t::FeasibleFound ||
-        sol.get_termination_status() == mip_termination_status_t::Optimal;
-      bool is_maximization = problem.presolve_data.objective_scaling_factor < 0;
-      bool early_heuristic_is_better =
-        !sol_has_incumbent || (is_maximization ? early_best_user_obj > sol.get_objective_value()
-                                               : early_best_user_obj < sol.get_objective_value());
-      if (early_heuristic_is_better) {
-        mip::problem_t<i_t, f_t> full_problem(op_problem);
-        mip::solution_t<i_t, f_t> fallback_sol(full_problem);
-        fallback_sol.copy_new_assignment(early_best_user_assignment);
-        fallback_sol.compute_feasibility();
-        if (fallback_sol.get_feasible()) {
-          auto stats                          = sol.get_stats();
-          stats.presolve_time                 = cuopt_presolve_time + presolve_time;
-          fallback_sol.post_process_completed = true;
-          sol                                 = fallback_sol.get_solution(true, stats, false);
-          CUOPT_LOG_DEBUG("Using early heuristic incumbent (objective %g)", early_best_user_obj);
-        }
-      }
+    cuopt::expect_gpu_context(op_problem.get_handle_ptr()->get_stream().get());
+    const auto unrepaired = mip::repair_final_point(
+      sol, op_problem, row_scale, settings.tolerances, settings.user_interrupt);
+    mip::reject_point_beyond_limits(sol,
+                                    op_problem,
+                                    row_scale,
+                                    settings.mip_scaling != CUOPT_MIP_SCALING_OFF,
+                                    settings.tolerances);
+    if (unrepaired && !sol.get_solution().is_empty()) {
+      mip::log_point_beyond_limits("The returned solution", op_problem, *unrepaired);
     }
-
-    // Strip auxiliary binary variables that were injected by SC reformulation.
-    // The caller only knows about the original n_orig_before_sc variables.
-    if (has_semi_continuous && sol.get_solution().size() > static_cast<size_t>(n_orig_before_sc)) {
-      sol.get_solution().resize(n_orig_before_sc, op_problem.get_handle_ptr()->get_stream());
-    }
-
-    if (has_semi_continuous &&
-        (sol.get_termination_status() == mip_termination_status_t::FeasibleFound ||
-         sol.get_termination_status() == mip_termination_status_t::Optimal)) {
-      auto host_solution =
-        cuopt::host_copy(sol.get_solution(), op_problem.get_handle_ptr()->get_stream());
-      const f_t active_tol          = settings.tolerances.integrality_tolerance;
-      i_t num_active_fallback_big_m = 0;
-      std::string active_fallback_big_m_var_name;
-      for (i_t i = 0; i < static_cast<i_t>(sc_used_fallback_big_m.size()); ++i) {
-        if (!sc_used_fallback_big_m[i]) { continue; }
-        if (host_solution[i] >= settings.semi_continuous_big_m - active_tol) {
-          ++num_active_fallback_big_m;
-          if (active_fallback_big_m_var_name.empty()) {
-            if (i < static_cast<i_t>(original_variable_names.size()) &&
-                !original_variable_names[i].empty()) {
-              active_fallback_big_m_var_name = original_variable_names[i];
-            } else {
-              active_fallback_big_m_var_name = "X" + std::to_string(i);
-            }
-          }
-        }
-      }
-      if (num_active_fallback_big_m > 0) {
-        std::ostringstream error_msg;
-        error_msg << "Semi-continuous variable " << active_fallback_big_m_var_name
-                  << " is at upper bound coming from big-M " << settings.semi_continuous_big_m
-                  << "; results may depend on artificial upper bound";
-        if (num_active_fallback_big_m > 1) {
-          error_msg << " " << (num_active_fallback_big_m - 1)
-                    << " additional semi-continuous variables are also at fallback big-M";
-        }
-        return mip_solution_t<i_t, f_t>{
-          cuopt::logic_error(error_msg.str(), cuopt::error_type_t::RuntimeError),
-          op_problem.get_handle_ptr()->get_stream()};
-      }
-    }
-
-    sol.log_detailed_summary();
-
-    if (settings.sol_file != "") {
-      CUOPT_LOG_INFO("Writing solution to file %s", settings.sol_file.c_str());
-      sol.write_to_sol_file(settings.sol_file, op_problem.get_handle_ptr()->get_stream());
-    }
-
-    return sol;
+    return_better_known_point(sol, relaxation_unbounded, cuopt_presolve_time + presolve_time);
+    return finish(std::move(sol));
   } catch (const cuopt::logic_error& e) {
     CUOPT_LOG_ERROR("Error in solve_mip: %s", e.what());
     return mip_solution_t<i_t, f_t>{e, op_problem.get_handle_ptr()->get_stream()};
-  } catch (const std::bad_alloc& e) {
-    CUOPT_LOG_ERROR("Error in solve_mip: %s", e.what());
-    return mip_solution_t<i_t, f_t>{
-      cuopt::logic_error("Memory allocation failed", cuopt::error_type_t::RuntimeError),
-      op_problem.get_handle_ptr()->get_stream()};
   } catch (const std::exception& e) {
-    CUOPT_LOG_ERROR("Unexpected error in solve_mip: %s", e.what());
-    throw;
+    const auto error = cuopt::gpu_failure(e, op_problem.get_handle_ptr()->get_stream().get());
+    if (!error) {
+      CUOPT_LOG_ERROR("Unexpected error in solve_mip: %s", e.what());
+      throw;
+    }
+    CUOPT_LOG_ERROR("Error in solve_mip: %s (%s)", error->what(), e.what());
+    return mip_solution_t<i_t, f_t>{*error, op_problem.get_handle_ptr()->get_stream()};
   }
 }
 template <typename i_t, typename f_t>
@@ -958,6 +1195,12 @@ mip_solution_t<i_t, f_t> solve_mip(optimization_problem_t<i_t, f_t>& op_problem,
   cuopt_expects(!op_problem.has_quadratic_objective() && !op_problem.has_quadratic_constraints(),
                 error_type_t::ValidationError,
                 "Mixed-integer quadratic problems (MIQP/MIQCP) are not supported.");
+
+  // Only on request: the process is not ours to end
+  std::optional<cuopt::stuck_gpu_guard_t> gpu_guard;
+  if (const auto grace = cuopt::stuck_gpu_guard_t::grace_from_environment()) {
+    gpu_guard.emplace(settings_const.time_limit, *grace);
+  }
 
   std::exception_ptr exception;
   i_t num_threads = 0;
@@ -977,6 +1220,7 @@ mip_solution_t<i_t, f_t> solve_mip(optimization_problem_t<i_t, f_t>& op_problem,
 
   // catch problem representation troubles early
   try {
+    cuopt::expect_gpu_context(op_problem.get_handle_ptr()->get_stream().get());
     problem_checking_t<i_t, f_t>::check_problem_representation(op_problem);
   } catch (const cuopt::logic_error& e) {
     CUOPT_LOG_ERROR("Error in solve_mip: %s", e.what());
@@ -985,9 +1229,7 @@ mip_solution_t<i_t, f_t> solve_mip(optimization_problem_t<i_t, f_t>& op_problem,
 
   // Check for crossing bounds before the pre_solve_heuristics try to build a problem_t
   if (problem_checking_t<i_t, f_t>::has_crossing_bounds(op_problem)) {
-    return mip_solution_t<i_t, f_t>(mip_termination_status_t::Infeasible,
-                                    solver_stats_t<i_t, f_t>{},
-                                    op_problem.get_handle_ptr()->get_stream());
+    return solution_without_point(mip_termination_status_t::Infeasible, op_problem);
   }
 
   init_logger_t log(settings_const.log_file, settings_const.log_to_console);
@@ -1023,7 +1265,8 @@ mip_solution_t<i_t, f_t> solve_mip(optimization_problem_t<i_t, f_t>& op_problem,
           user_obj,
           std::chrono::duration<double>(std::chrono::steady_clock::now() - probe_start).count());
       },
-      mip::derive_seed(settings_const.seed, mip::rng_id_t::early_cpufj));
+      mip::derive_seed(settings_const.seed, mip::rng_id_t::early_cpufj),
+      settings_const.submip_params.cpufj_lp_relaxation);
     pre_solve_heuristics->start(1, /*low_latency=*/true);
   }
   cuopt::scope_guard release_probe([&pre_solve_heuristics] {
@@ -1076,6 +1319,12 @@ mip_solution_t<i_t, f_t> solve_mip(raft::handle_t const* handle_ptr,
 {
   // launch trivial heuristics on a separate thread while the OMP and the GPU problem are being
   // initialized.
+  try {
+    cuopt::expect_gpu_context(handle_ptr->get_stream().get());
+  } catch (const cuopt::logic_error& e) {
+    CUOPT_LOG_ERROR("Error in solve_mip: %s", e.what());
+    return mip_solution_t<i_t, f_t>{e, handle_ptr->get_stream()};
+  }
   auto op_problem = mps_data_model_to_optimization_problem(handle_ptr, mps_data_model);
   return solve_mip(op_problem, settings);
 }
@@ -1089,6 +1338,7 @@ std::unique_ptr<mip_solution_interface_t<i_t, f_t>> solve_mip(
   cpu_optimization_problem_t<i_t, f_t>& cpu_problem,
   mip_solver_settings_t<i_t, f_t> const& settings)
 {
+  cuopt::expect_gpu_context(cudaStreamPerThread);
   // Create CUDA resources for the conversion
   rmm::cuda_stream stream;
   raft::handle_t handle(stream);

@@ -6,6 +6,14 @@ and test the module against the matching `libcuopt` conda artifact and retain
 the Maven `target/` output as a workflow artifact. Publication to a supported
 Maven repository has not been defined.
 
+## Runtime requirements
+
+The classifier jars embed cuOpt but not the CUDA math libraries. `libcublas`,
+`libcusparse` and `libnvJitLink` come from the host, so the host needs CUDA
+Toolkit 13.3 or newer (cuSPARSE 12.8 or newer) for the CUDA 13 jars. With an
+older cuSPARSE, cuOpt logs a warning and runs PDLP without SpMVOp, which may be
+slower.
+
 ## Building
 
 The module is an opt-in target of the repository-level `build.sh`. It is not

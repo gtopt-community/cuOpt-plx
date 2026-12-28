@@ -135,8 +135,9 @@ void append_solver_parameters(const solver_settings_t<i_t, f_t>& settings,
  * throws std::invalid_argument. A map with more entries than twice the number
  * of registered parameter slots throws std::invalid_argument as well. That
  * limit follows the parameter tables. log_file, solution_file,
- * user_problem_file, and presolve_file are replaced with an empty string:
- * those values are paths the solver would open on this host. The names are
+ * user_problem_file, presolve_file, and crossover_highs_library are replaced
+ * with an empty string: those values are paths the solver would open (or load
+ * code from) on this host. The names are
  * listed explicitly, so a later string parameter that is not a path is
  * applied as sent.
  */
@@ -148,7 +149,7 @@ void apply_parameter_overrides(solver_settings_t<i_t, f_t>& settings,
 inline bool is_remote_file_path_parameter(const std::string& name)
 {
   return name == CUOPT_LOG_FILE || name == CUOPT_SOLUTION_FILE || name == CUOPT_USER_PROBLEM_FILE ||
-         name == CUOPT_PRESOLVE_FILE;
+         name == CUOPT_PRESOLVE_FILE || name == CUOPT_CROSSOVER_HIGHS_LIBRARY;
 }
 
 }  // namespace cuopt::mathematical_optimization

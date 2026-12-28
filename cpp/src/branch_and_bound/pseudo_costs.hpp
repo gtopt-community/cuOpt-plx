@@ -262,6 +262,7 @@ class pseudo_costs_t {
   reliability_branching_settings_t<i_t, f_t> reliability_branching_settings;
   simplex::simplex_solver_settings_t<i_t, f_t> settings;
   csr_matrix_t<i_t, f_t> Arow;
+  int64_t root_lp_iterations = 0;  // simplex iterations before the tree, without strong branching
 
  protected:
   std::vector<omp_atomic_t<f_t>> pseudo_cost_sum_up;

@@ -47,6 +47,7 @@ cdef extern from "cuopt/mathematical_optimization/mip/solver_solution.hpp" names
         TimeLimit "cuopt::mathematical_optimization::mip_termination_status_t::TimeLimit" # noqa
         WorkLimit "cuopt::mathematical_optimization::mip_termination_status_t::WorkLimit" # noqa
         UnboundedOrInfeasible "cuopt::mathematical_optimization::mip_termination_status_t::UnboundedOrInfeasible" # noqa
+        NumericalError "cuopt::mathematical_optimization::mip_termination_status_t::NumericalError" # noqa
 
 
 cdef extern from "cuopt/mathematical_optimization/pdlp/solver_solution.hpp" namespace "cuopt::mathematical_optimization": # noqa

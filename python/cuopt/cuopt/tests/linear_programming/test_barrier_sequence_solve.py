@@ -570,3 +570,61 @@ def test_update_rhs_rejects_wrong_length():
 
     with pytest.raises(Exception, match="match the cached problem row count"):
         model.update_rhs(np.array([1.0, 2.0]))
+
+
+# min x + 2y s.t. x + y >= 1, x >= 0.2, y >= 0.3, 0 <= x, y <= 4. Three rows on
+# two columns: without sequence_solve, the automatic dualize choice solves the
+# dual of this LP.
+MORE_ROWS_THAN_COLUMNS = dict(
+    values=[1.0, 1.0, 1.0, 1.0],
+    indices=[0, 1, 0, 1],
+    offsets=[0, 2, 3, 4],
+    senses="GGG",
+    lower=[0.0, 0.0],
+    upper=[4.0, 4.0],
+    objective=[1.0, 2.0],
+)
+
+
+@pytest.mark.parametrize("dualize", [-1, 1])
+def test_lp_barrier_sequence_solve_with_dualize(dualize, capfd):
+    """Updates never reach the dual LP of an LP that barrier dualizes.
+
+    The automatic choice keeps the primal so the cache is reused; an explicit
+    dualize=1 solves the dual and keeps no cache, so an update is refused.
+    """
+    settings = _sequence_settings()
+    settings.set_parameter("method", solver_settings.SolverMethod.Barrier)
+    settings.set_parameter("dualize", dualize)
+    model = _build(
+        **dict(MORE_ROWS_THAN_COLUMNS, rhs=[1.0, 0.2, 0.3]), quadratic=False
+    )
+
+    first, log = _solve(model, settings, capfd)
+    assert first.get_termination_reason() == "Optimal"
+    assert ("Solving the dual" in log) == (dualize == 1)
+
+    if dualize == 1:
+        with pytest.raises(Exception, match="no barrier transform"):
+            model.update_rhs(np.array([2.0, 0.2, 0.3]))
+        return
+
+    # min 3x + 2y: x = 0.2, y = 0.8, objective 2.2
+    model.update_linear_objective(np.array([3.0, 2.0]))
+    solution, log = _solve(model, settings, capfd)
+    assert REUSE_LOG in log
+    assert solution.get_termination_reason() == "Optimal"
+    assert solution.get_primal_objective() == pytest.approx(2.2, abs=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(solution.get_primal_solution()), [0.2, 0.8], atol=1e-6
+    )
+
+    # x + y >= 2: x = 0.2, y = 1.8, objective 4.2
+    model.update_rhs(np.array([2.0, 0.2, 0.3]))
+    solution, log = _solve(model, settings, capfd)
+    assert REUSE_LOG in log
+    assert solution.get_termination_reason() == "Optimal"
+    assert solution.get_primal_objective() == pytest.approx(4.2, abs=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(solution.get_primal_solution()), [0.2, 1.8], atol=1e-6
+    )

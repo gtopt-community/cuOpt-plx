@@ -17,6 +17,7 @@
 
 #include <cuopt/mathematical_optimization/utilities/cython_types.hpp>
 
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -327,6 +328,21 @@ class lp_solution_interface_t : public optimization_problem_solution_interface_t
   virtual f_t get_last_restart_kkt_score() const                                     = 0;
   virtual f_t get_sum_solution_weight() const                                        = 0;
   virtual i_t get_iterations_since_last_restart() const                              = 0;
+
+  /**
+   * @brief Which tolerances the returned point meets
+   * @return a CUOPT_LP_STOPPING_CRITERION_* value; 0 when the solver does not report it
+   */
+  virtual i_t get_stopping_criterion(i_t = 0) const { return 0; }
+
+  /**
+   * @brief Relative gap between the primal and dual objectives of the returned point
+   * @return the gap, NaN when it was not measured
+   */
+  virtual f_t get_relative_objective_gap(i_t = 0) const
+  {
+    return std::numeric_limits<f_t>::quiet_NaN();
+  }
 
   /**
    * @brief Convert to Python/Cython return type (polymorphic version)

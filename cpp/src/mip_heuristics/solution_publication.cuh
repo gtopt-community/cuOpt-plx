@@ -28,6 +28,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace cuopt::mathematical_optimization::mip {
@@ -47,6 +48,14 @@ class solution_publication_t {
   }
 
   bool enabled() const { return handle_ != nullptr; }
+
+  struct accepted_point_t {
+    f_t user_objective;
+    std::vector<f_t> assignment;  // on the original problem, with the semi-continuous auxiliaries
+  };
+
+  // The last point that the callbacks got. Call it when no other thread publishes any more.
+  const std::optional<accepted_point_t>& best_accepted() const { return best_accepted_; }
 
   void set_published_floor(f_t solver_objective)
   {
@@ -84,11 +93,22 @@ class solution_publication_t {
 
     if (!(solver_objective < best_published_objective_)) { return false; }
     cuopt_func_call(audit_feasibility(device_id_, problem_ptr, assignment));
+    // Undoing presolve can move the point beyond the limits, and then it is no incumbent
+    auto lifted = build_user_assignment(problem_ptr, assignment);
+    if (!lifted.has_value()) { return false; }
     best_published_objective_ = solver_objective;
 
-    const auto user_assignment = build_user_assignment(problem_ptr, assignment);
-    const f_t user_objective   = problem_ptr->get_user_obj_from_solver_obj(solver_objective);
-    const f_t user_bound       = stats_.get_solution_bound();
+    const f_t user_objective = problem_ptr->get_user_obj_from_solver_obj(solver_objective);
+    best_accepted_           = accepted_point_t{user_objective, *lifted};
+    auto& user_assignment    = *lifted;
+    if (mip_solver_settings_accessor<i_t, f_t>::has_semi_continuous_callback_translation(
+          settings_)) {
+      strip_semi_continuous_auxiliaries_from_assignment(
+        user_assignment,
+        mip_solver_settings_accessor<i_t, f_t>::get_semi_continuous_original_num_variables(
+          settings_));
+    }
+    const f_t user_bound = stats_.get_solution_bound();
     CUOPT_LOG_DEBUG(
       "Publishing incumbent: objective %g, %lu variables", user_objective, user_assignment.size());
 
@@ -127,9 +147,10 @@ class solution_publication_t {
     }
   }
 
-  // Lifts a solver-space assignment into the space the callbacks were set up for.
-  std::vector<f_t> build_user_assignment(problem_t<i_t, f_t>* problem_ptr,
-                                         const std::vector<f_t>& assignment)
+  // Lifts a solver-space assignment to the original problem. Empty when the point is not accepted
+  // there.
+  std::optional<std::vector<f_t>> build_user_assignment(problem_t<i_t, f_t>* problem_ptr,
+                                                        const std::vector<f_t>& assignment)
   {
     // The B&B thread may never have selected a device of its own.
     RAFT_CUDA_TRY(cudaSetDevice(device_id_));
@@ -141,15 +162,9 @@ class solution_publication_t {
     if (problem_ptr->has_papilo_presolve_data()) {
       problem_ptr->papilo_uncrush_assignment(d_assignment, stream);
     }
-    auto user_assignment = cuopt::host_copy(d_assignment, stream);
-    if (mip_solver_settings_accessor<i_t, f_t>::has_semi_continuous_callback_translation(
-          settings_)) {
-      strip_semi_continuous_auxiliaries_from_assignment(
-        user_assignment,
-        mip_solver_settings_accessor<i_t, f_t>::get_semi_continuous_original_num_variables(
-          settings_));
-    }
-    return user_assignment;
+    const auto& is_accepted = problem_ptr->presolve_data.original_point_is_accepted;
+    if (is_accepted && !is_accepted(d_assignment, stream)) { return std::nullopt; }
+    return cuopt::host_copy(d_assignment, stream);
   }
 
   bool has_get_solution_callback() const
@@ -170,6 +185,7 @@ class solution_publication_t {
   std::unique_ptr<raft::handle_t> handle_;
   std::mutex mutex_;
   f_t best_published_objective_{std::numeric_limits<f_t>::max()};
+  std::optional<accepted_point_t> best_accepted_;
 };
 
 }  // namespace cuopt::mathematical_optimization::mip

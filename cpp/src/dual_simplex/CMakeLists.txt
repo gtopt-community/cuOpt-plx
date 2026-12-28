@@ -9,6 +9,8 @@ set(DUAL_SIMPLEX_SRC_FILES
   ${CMAKE_CURRENT_SOURCE_DIR}/bound_flipping_ratio_test.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/crossover.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/folding.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/gtlu_basis_factor_select.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/highs_crossover_backend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/initial_basis.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/phase1.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/phase2.cpp

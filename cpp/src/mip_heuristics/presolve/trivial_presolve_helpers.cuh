@@ -13,6 +13,7 @@
 
 #include <thrust/functional.h>
 
+#include <mip_heuristics/utils.hpp>
 #include <utilities/copy_helpers.hpp>
 
 namespace cuopt::mathematical_optimization::mip {
@@ -48,6 +49,19 @@ struct is_variable_free_t {
   }
 };
 
+// Best value of a column that is in no row: its cheapest bound. A column without cost can take any
+// value, and one without that bound has no best value; both then get a finite one, because an
+// infinite value makes the objective NaN or infinite. unused_var_obj_offset_t reports the second
+// case as an infinite objective offset.
+template <typename f_t>
+__host__ __device__ inline f_t best_value_without_rows(f_t cost, f_t lower, f_t upper)
+{
+  const f_t best = cost > 0 ? lower : upper;
+  if (isfinite(best)) { return best; }
+  const f_t other = cost > 0 ? upper : lower;
+  return isfinite(other) ? other : f_t{0};
+}
+
 template <typename i_t, typename f_t, typename f_t2>
 struct assign_fixed_var_t {
   raft::device_span<i_t> is_var_used;
@@ -74,7 +88,7 @@ struct assign_fixed_var_t {
       auto orig_v_idx = variable_mapping[i];
       auto bounds     = variable_bounds[i];
       fixed_assignment[orig_v_idx] =
-        (objective_coefficients[i] > 0) ? get_lower(bounds) : get_upper(bounds);
+        best_value_without_rows(objective_coefficients[i], get_lower(bounds), get_upper(bounds));
     }
   }
 };
@@ -130,6 +144,26 @@ struct update_constraint_bounds_t {
     auto cnst_off = unused_csr_cnst_bound_offsets[i];
     constraint_lower_bounds[cnst] -= cnst_off;
     constraint_upper_bounds[cnst] -= cnst_off;
+  }
+};
+
+// The bounds are those left after the activity of the fixed variables was subtracted
+template <typename i_t, typename f_t>
+struct removed_row_is_violated_t {
+  raft::device_span<const i_t> row_is_kept;
+  raft::device_span<const f_t> fixed_activity;
+  raft::device_span<const f_t> lower;
+  raft::device_span<const f_t> upper;
+  f_t absolute_tolerance;
+  f_t relative_tolerance;
+  __device__ bool operator()(i_t i) const
+  {
+    if (row_is_kept[i]) { return false; }
+    const f_t tolerance = get_cstr_tolerance<i_t, f_t>(lower[i] + fixed_activity[i],
+                                                       upper[i] + fixed_activity[i],
+                                                       absolute_tolerance,
+                                                       relative_tolerance);
+    return lower[i] > tolerance || upper[i] < -tolerance;
   }
 };
 

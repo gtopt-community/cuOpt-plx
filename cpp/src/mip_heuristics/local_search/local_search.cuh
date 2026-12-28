@@ -38,6 +38,15 @@ struct ls_config_t {
   ls_method_t ls_method                   = ls_method_t::RANDOM;
 };
 
+template <typename i_t, typename f_t, typename Round, typename Retry>
+bool round_or_retry(const mip_solver_context_t<i_t, f_t>& context, Round round, Retry retry)
+{
+  if (round()) { return true; }
+  // Branch and bound may have finished while rounding solved its own LP.
+  if (context.branch_and_bound_has_optimal_solution.load()) { return false; }
+  return retry();
+}
+
 template <typename i_t, typename f_t>
 class local_search_t {
  public:
@@ -137,6 +146,9 @@ class local_search_t {
 
   omp_atomic_t<f_t> local_search_best_obj{std::numeric_limits<double>::max()};
   population_t<i_t, f_t>* pop_ptr{nullptr};
+
+ private:
+  bool retry_lp_and_feasibility_jump(solution_t<i_t, f_t>& solution, const timer_t& timer);
 };
 
 }  // namespace cuopt::mathematical_optimization::mip

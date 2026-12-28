@@ -29,7 +29,8 @@ struct PinnedHostAllocator {
     return ptr;
   }
 
-  void deallocate(T* p, std::size_t) { RAFT_CUDA_TRY(cudaFreeHost(p)); }
+  // Called from destructors, also while another CUDA error unwinds the stack: must not throw
+  void deallocate(T* p, std::size_t) noexcept { RAFT_CUDA_TRY_NO_THROW(cudaFreeHost(p)); }
 };
 
 template <typename T, typename U>

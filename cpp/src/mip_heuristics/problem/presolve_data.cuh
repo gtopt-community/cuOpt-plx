@@ -14,6 +14,8 @@
 #include <cuda/stream>
 #include <rmm/device_uvector.hpp>
 
+#include <functional>
+
 namespace cuopt {
 namespace mathematical_optimization::mip {
 
@@ -72,6 +74,7 @@ class presolve_data_t {
       additional_var_id_per_var(other.additional_var_id_per_var),
       objective_offset(other.objective_offset),
       objective_scaling_factor(other.objective_scaling_factor),
+      removed_violated_row(other.removed_violated_row),
       variable_mapping(other.variable_mapping, stream),
       fixed_var_assignment(other.fixed_var_assignment, stream),
       var_flags(other.var_flags, stream),
@@ -79,6 +82,7 @@ class presolve_data_t {
       papilo_reduced_to_original_map(other.papilo_reduced_to_original_map),
       papilo_original_to_reduced_map(other.papilo_original_to_reduced_map),
       papilo_original_num_variables(other.papilo_original_num_variables),
+      original_point_is_accepted(other.original_point_is_accepted),
       postsolve_reconstructions(other.postsolve_reconstructions)
   {
   }
@@ -125,6 +129,8 @@ class presolve_data_t {
   i_t get_papilo_original_num_variables() const { return papilo_original_num_variables; }
   void papilo_uncrush_assignment(rmm::device_uvector<f_t>& assignment,
                                  cuda::stream_ref stream) const;
+  void papilo_uncrush_assignment(const std::vector<f_t>& assignment,
+                                 std::vector<f_t>& full_assignment) const;
 
   presolve_data_t(presolve_data_t&&)                 = default;
   presolve_data_t& operator=(presolve_data_t&&)      = default;
@@ -136,6 +142,8 @@ class presolve_data_t {
   std::vector<i_t> additional_var_id_per_var;
   f_t objective_offset;
   f_t objective_scaling_factor;
+  // Trivial presolve removed a row without variables that does not hold: no feasible point
+  bool removed_violated_row{false};
 
   rmm::device_uvector<i_t> variable_mapping;
   rmm::device_uvector<f_t> fixed_var_assignment;
@@ -145,6 +153,11 @@ class presolve_data_t {
   std::vector<i_t> papilo_reduced_to_original_map{};
   std::vector<i_t> papilo_original_to_reduced_map{};
   i_t papilo_original_num_variables{0};
+
+  // Tests a point on the problem that was given to solve_mip, after all of presolve was undone.
+  // Not set: every point is accepted.
+  std::function<bool(const rmm::device_uvector<f_t>&, cuda::stream_ref)>
+    original_point_is_accepted{};
   // Append-only GPU-presolve reconstruction log (AffineSub from probing, BlockBve from block-BVE).
   // post_process_assignment replays in reverse append order.
   std::vector<postsolve_reconstruction_t<i_t, f_t>> postsolve_reconstructions;

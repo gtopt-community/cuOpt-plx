@@ -18,6 +18,7 @@
 #include <utilities/common_utils.hpp>
 #include <utilities/copy_helpers.hpp>
 #include <utilities/error.hpp>
+#include <utilities/row_type_form.hpp>
 
 #include <raft/core/handle.hpp>
 #include <raft/util/cudart_utils.hpp>
@@ -26,9 +27,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <pdlp/translate.hpp>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -406,26 +412,38 @@ TEST(pslp_presolve, compare_with_no_presolve)
   EXPECT_NEAR(obj_no_presolve, obj_pslp, obj_tolerance * fabs(obj_no_presolve))
     << "PSLP presolve should give same objective as no presolve";
 
-  // Also test the solution vector (primal) and dual solution vector for equality
-
-  // Get the primal solution for both solves
+  // afiro's optimal face is not a single point (one variable can move between ~5.9 and ~383.9
+  // at the same objective), so the two primal vectors need not match. Instead check that the
+  // postsolved PSLP primal is an optimal point of the original problem: feasible, and with the
+  // no-presolve objective when evaluated on the original data.
+  constexpr double feas_tolerance = 1e-5;
   auto h_primal_no_presolve =
     host_copy(solution_no_presolve.get_primal_solution(), handle_.get_stream());
   auto h_primal_pslp = host_copy(solution_pslp.get_primal_solution(), handle_.get_stream());
 
   ASSERT_EQ(h_primal_no_presolve.size(), h_primal_pslp.size())
     << "Primal solution sizes must match";
-  // Compute relative L2 error between h_primal_no_presolve and h_primal_pslp
-  double num   = 0.0;
-  double denom = 0.0;
-  for (size_t i = 0; i < h_primal_no_presolve.size(); ++i) {
-    double diff = h_primal_no_presolve[i] - h_primal_pslp[i];
-    num += diff * diff;
-    denom += h_primal_no_presolve[i] * h_primal_no_presolve[i];
-  }
-  double rel_l2_err = denom > 0 ? sqrt(num) / sqrt(denom) : sqrt(num);
-  EXPECT_LT(rel_l2_err, 1e-2) << "Relative L2 error in primal solution is too large (" << rel_l2_err
-                              << ")";
+
+  double pslp_obj_on_original = compute_objective(mps_data_model.get_objective_coefficients(),
+                                                  h_primal_pslp,
+                                                  mps_data_model.get_objective_offset());
+  EXPECT_NEAR(obj_no_presolve, pslp_obj_on_original, obj_tolerance * fabs(obj_no_presolve))
+    << "Postsolved PSLP primal should reach the no-presolve objective on the original problem";
+
+  check_variable_bounds(h_primal_pslp,
+                        mps_data_model.get_variable_lower_bounds(),
+                        mps_data_model.get_variable_upper_bounds(),
+                        feas_tolerance);
+  std::vector<double> residuals;
+  compute_constraint_residuals(mps_data_model.get_constraint_matrix_values(),
+                               mps_data_model.get_constraint_matrix_indices(),
+                               mps_data_model.get_constraint_matrix_offsets(),
+                               h_primal_pslp,
+                               residuals);
+  check_constraint_satisfaction(residuals,
+                                mps_data_model.get_constraint_lower_bounds(),
+                                mps_data_model.get_constraint_upper_bounds(),
+                                feas_tolerance);
 }
 
 // Test PSLP postsolve with reduced costs
@@ -626,6 +644,384 @@ TEST(pslp_presolve, infeasible_large_magnitude_end_to_end_solve_detects_infeasib
   optimization_problem_solution_t<int, double> solution = solve_lp(&handle_, mps, solver_settings);
 
   EXPECT_EQ((int)solution.get_termination_status(), CUOPT_TERMINATION_STATUS_INFEASIBLE);
+}
+
+// A block-diagonal LP of many small feasible and bounded LPs. Each has a doubleton equality, a
+// column that may be free, implied bounds and singleton columns, so that the presolver uses most
+// of its reductions. With tiny != 0 one inequality of every block also holds a coefficient of that
+// size on the variable that the doubleton equality substitutes.
+static io::mps_data_model_t<int, double> make_block_lp(int n_blocks,
+                                                       double tiny,
+                                                       bool maximize = false)
+{
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  std::int64_t state   = 7;
+  const auto draw      = [&state](int n) {
+    state = (state * 1103515245 + 12345) & 0x7fffffff;
+    return static_cast<int>((state >> 16) % n);
+  };
+  std::vector<double> values, row_lb, row_ub, cost, lb, ub;
+  std::vector<int> indices, offsets{0};
+  enum kind_t { equal, at_least, at_most, slack };
+  for (int b = 0; b < n_blocks; ++b) {
+    const int first = static_cast<int>(cost.size());
+    const int n     = 4 + draw(2);
+    std::vector<double> x(n);  // a feasible point
+    for (auto& v : x) {
+      v = draw(6);
+    }
+    for (auto& v : x) {
+      if (draw(2) == 0) { v = 0; }
+    }
+    const bool free_column = draw(2) == 1;
+    const auto add_row     = [&](const std::vector<double>& row, int kind) {
+      double activity = 0;
+      for (int j = 0; j < n; ++j) {
+        if (row[j] == 0) { continue; }
+        indices.push_back(first + j);
+        values.push_back(row[j]);
+        if (std::abs(row[j]) > 1e-9) { activity += row[j] * x[j]; }
+      }
+      offsets.push_back(static_cast<int>(indices.size()));
+      row_lb.push_back(kind == equal || kind == at_least ? activity : -inf);
+      row_ub.push_back(kind == at_least ? inf : activity + (kind == slack ? 4.0 : 0.0));
+    };
+    std::vector<double> row(n, 0.0);
+    row[0] = 1 + draw(3);
+    row[1] = 1 + draw(3);
+    add_row(row, equal);
+    row.assign(n, 0.0);
+    row[0] = 1;
+    row[1] = draw(3);
+    row[2] = draw(2);
+    row[3] = 1;
+    add_row(row, equal + draw(2));
+    row.assign(n, 0.0);
+    row[2] = 1;
+    row[0] = -tiny;
+    row[3] = draw(2);
+    add_row(row, at_least + draw(2));
+    for (auto& v : row) {
+      v = draw(4);
+    }
+    add_row(row, at_most + draw(2));
+    for (int j = 0; j < n; ++j) {
+      cost.push_back(draw(10) - 4);
+      lb.push_back(j == 0 && free_column ? -inf : 0.0);
+      ub.push_back(j == 0 && free_column ? inf : 20.0);
+    }
+  }
+  io::mps_data_model_t<int, double> model;
+  model.set_csr_constraint_matrix(values, indices, offsets);
+  model.set_constraint_lower_bounds(row_lb);
+  model.set_constraint_upper_bounds(row_ub);
+  if (maximize) {
+    for (auto& v : cost) {
+      v = -v;
+    }
+    model.set_maximize(true);
+  }
+  model.set_objective_coefficients(cost);
+  model.set_variable_lower_bounds(lb);
+  model.set_variable_upper_bounds(ub);
+  return model;
+}
+
+// Largest violation of the rows, the bounds and the signs of the duals, and the duality gap, all
+// computed from the original data. Only x and y of the solver are used.
+struct original_kkt_t {
+  double primal{0};
+  double dual{0};
+  double gap{0};
+  double objective{0};
+};
+
+static original_kkt_t original_kkt(const io::mps_data_model_t<int, double>& model,
+                                   const std::vector<double>& x,
+                                   const std::vector<double>& y)
+{
+  const auto& values  = model.get_constraint_matrix_values();
+  const auto& indices = model.get_constraint_matrix_indices();
+  const auto& offsets = model.get_constraint_matrix_offsets();
+  original_kkt_t kkt;
+  // A maximisation is checked as the minimisation of the negated objective, with negated duals
+  const double sense = model.get_sense() ? -1.0 : 1.0;
+  std::vector<double> z(model.get_objective_coefficients());
+  for (auto& v : z) {
+    v *= sense;
+  }
+  double dual_objective = 0;
+  const auto side       = [&](double multiplier, double lower, double upper) {
+    const double bound = multiplier > 0 ? lower : upper;
+    if (std::isfinite(bound)) {
+      dual_objective += multiplier * bound;
+    } else {
+      kkt.dual = std::max(kkt.dual, std::abs(multiplier));
+    }
+  };
+  for (std::size_t j = 0; j < x.size(); ++j) {
+    kkt.objective += z[j] * x[j];
+    kkt.primal = std::max({kkt.primal,
+                           model.get_variable_lower_bounds()[j] - x[j],
+                           x[j] - model.get_variable_upper_bounds()[j]});
+  }
+  for (std::size_t i = 0; i < y.size(); ++i) {
+    double activity = 0;
+    for (int p = offsets[i]; p < offsets[i + 1]; ++p) {
+      activity += values[p] * x[indices[p]];
+      z[indices[p]] -= values[p] * sense * y[i];
+    }
+    const double lower = model.get_constraint_lower_bounds()[i];
+    const double upper = model.get_constraint_upper_bounds()[i];
+    kkt.primal         = std::max({kkt.primal, lower - activity, activity - upper});
+    side(sense * y[i], lower, upper);
+  }
+  for (std::size_t j = 0; j < x.size(); ++j) {
+    side(z[j], model.get_variable_lower_bounds()[j], model.get_variable_upper_bounds()[j]);
+  }
+  kkt.gap = std::abs(kkt.objective - dual_objective) / (1 + std::abs(kkt.objective));
+  return kkt;
+}
+
+// PSLP 0.1.0 returned wrong duals here: the dual of an implied bound stayed on a bound that the
+// original LP does not have, or a one-sided row was treated as an equation. A solution without
+// crossover is not a vertex, which is the harder case.
+class pslp_duals_on_original_lp : public testing::TestWithParam<std::tuple<method_t, bool, bool>> {
+};
+
+TEST_P(pslp_duals_on_original_lp, signs_and_gap)
+{
+  const raft::handle_t handle{};
+  const auto [method, maximize, row_types]   = GetParam();
+  const auto model                           = make_block_lp(400, 0.0, maximize);
+  auto settings                              = pdlp_solver_settings_t<int, double>{};
+  settings.method                            = method;
+  settings.num_gpus                          = 1;
+  settings.tolerances.relative_gap_tolerance = 1e-8;
+  settings.tolerances.absolute_gap_tolerance = 1e-8;
+  // Barrier and simplex end far below their tolerances. PDLP stops when the 2-norm of a residual is
+  // below eps (1 + the norm of the cost or of the row bounds), which also limits each single entry.
+  constexpr double eps                          = 1e-6;
+  settings.tolerances.absolute_primal_tolerance = eps;
+  settings.tolerances.relative_primal_tolerance = eps;
+  settings.tolerances.absolute_dual_tolerance   = eps;
+  settings.tolerances.relative_dual_tolerance   = eps;
+  double cost_norm                              = 0;
+  double bound_norm                             = 0;
+  for (const double c : model.get_objective_coefficients()) {
+    cost_norm += c * c;
+  }
+  for (std::size_t i = 0; i < model.get_constraint_lower_bounds().size(); ++i) {
+    const double lower = model.get_constraint_lower_bounds()[i];
+    const double upper = model.get_constraint_upper_bounds()[i];
+    const double bound = std::max(std::isfinite(lower) ? std::abs(lower) : 0.0,
+                                  std::isfinite(upper) ? std::abs(upper) : 0.0);
+    bound_norm += bound * bound;
+  }
+  const double tolerance =
+    method == method_t::PDLP ? eps * (1 + std::sqrt(std::max(cost_norm, bound_norm))) : 1e-5;
+  std::vector<double> objective;
+  for (const auto presolver : {presolver_t::None, presolver_t::PSLP}) {
+    settings.presolver = presolver;
+    auto solution      = solve_lp(&handle, row_types ? with_row_types(model) : model, settings);
+    ASSERT_EQ((int)solution.get_termination_status(), CUOPT_TERMINATION_STATUS_OPTIMAL);
+    const auto kkt = original_kkt(model,
+                                  host_copy(solution.get_primal_solution(), handle.get_stream()),
+                                  host_copy(solution.get_dual_solution(), handle.get_stream()));
+    EXPECT_LE(kkt.primal, tolerance) << "presolver " << (int)presolver;
+    EXPECT_LE(kkt.dual, tolerance) << "presolver " << (int)presolver;
+    EXPECT_LE(kkt.gap, tolerance) << "presolver " << (int)presolver;
+    objective.push_back(kkt.objective);
+  }
+  EXPECT_NEAR(objective[0], objective[1], tolerance * (1 + std::abs(objective[0])));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  pslp,
+  pslp_duals_on_original_lp,
+  testing::Combine(testing::Values(method_t::Barrier, method_t::DualSimplex, method_t::PDLP),
+                   testing::Bool(),
+                   testing::Bool()));
+
+// With the coefficients of 1e-19, PSLP 0.1.0 lost coefficients of other variables, and 0.1.1 and
+// 0.5.0 call this feasible LP infeasible.
+TEST(pslp_presolve, roundoff_coefficients_do_not_make_the_lp_infeasible)
+{
+  const raft::handle_t handle{};
+  const auto clean   = make_block_lp(400, 0.0);
+  const auto noisy   = make_block_lp(400, 1e-19);
+  auto settings      = pdlp_solver_settings_t<int, double>{};
+  settings.presolver = presolver_t::PSLP;
+  settings.method    = method_t::DualSimplex;
+  const auto a       = solve_lp(&handle, clean, settings);
+  const auto b       = solve_lp(&handle, noisy, settings);
+  const auto c       = solve_lp(&handle, with_row_types(noisy), settings);
+  ASSERT_EQ((int)a.get_termination_status(), CUOPT_TERMINATION_STATUS_OPTIMAL);
+  ASSERT_EQ((int)b.get_termination_status(), CUOPT_TERMINATION_STATUS_OPTIMAL);
+  ASSERT_EQ((int)c.get_termination_status(), CUOPT_TERMINATION_STATUS_OPTIMAL);
+  EXPECT_NEAR(a.get_objective_value(), b.get_objective_value(), 1e-6 * 6574.0);
+  EXPECT_NEAR(a.get_objective_value(), c.get_objective_value(), 1e-6 * 6574.0);
+}
+
+// Coefficients that are small but not at rounding level stay, and the verdict of presolve alone
+// does not end the solve: the original LP decides.
+TEST(pslp_presolve, only_the_original_lp_decides_that_there_is_no_optimum)
+{
+  const raft::handle_t handle{};
+  auto settings      = pdlp_solver_settings_t<int, double>{};
+  settings.presolver = presolver_t::PSLP;
+  settings.method    = method_t::DualSimplex;
+  {
+    const auto small = make_block_lp(400, 1e-13);
+    EXPECT_EQ((int)solve_lp(&handle, small, settings).get_termination_status(),
+              CUOPT_TERMINATION_STATUS_OPTIMAL);
+    EXPECT_EQ((int)solve_lp(&handle, with_row_types(small), settings).get_termination_status(),
+              CUOPT_TERMINATION_STATUS_OPTIMAL);
+  }
+  io::mps_data_model_t<int, double> model;  // x + y >= 3, x + 2 y <= 2 and 0 <= x, y
+  const std::vector<double> values{1, 1, 1, 2};
+  const std::vector<int> indices{0, 1, 0, 1}, offsets{0, 2, 4};
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  model.set_csr_constraint_matrix(values, indices, offsets);
+  model.set_constraint_lower_bounds(std::vector<double>{3, -inf});
+  model.set_constraint_upper_bounds(std::vector<double>{inf, 2});
+  model.set_objective_coefficients(std::vector<double>{1, 1});
+  model.set_variable_lower_bounds(std::vector<double>{0, 0});
+  model.set_variable_upper_bounds(std::vector<double>{inf, inf});
+  EXPECT_EQ((int)solve_lp(&handle, model, settings).get_termination_status(),
+            CUOPT_TERMINATION_STATUS_INFEASIBLE);
+  EXPECT_EQ((int)solve_lp(&handle, with_row_types(model), settings).get_termination_status(),
+            CUOPT_TERMINATION_STATUS_INFEASIBLE);
+  // Without the second row and with a negative cost the same LP is unbounded
+  model.set_constraint_upper_bounds(std::vector<double>{inf, inf});
+  model.set_objective_coefficients(std::vector<double>{-1, 1});
+  const auto unbounded = (int)solve_lp(&handle, model, settings).get_termination_status();
+  EXPECT_TRUE(unbounded == CUOPT_TERMINATION_STATUS_UNBOUNDED ||
+              unbounded == CUOPT_TERMINATION_STATUS_UNBOUNDED_OR_INFEASIBLE)
+    << unbounded;
+}
+
+// make_block_lp and at the end x + y >= 3 with x + 2 y <= 2: infeasible, which presolve finds
+static io::mps_data_model_t<int, double> make_infeasible_block_lp(int n_blocks)
+{
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  auto model           = make_block_lp(n_blocks, 0.0);
+  auto values          = model.get_constraint_matrix_values();
+  auto indices         = model.get_constraint_matrix_indices();
+  auto offsets         = model.get_constraint_matrix_offsets();
+  auto row_lb          = model.get_constraint_lower_bounds();
+  auto row_ub          = model.get_constraint_upper_bounds();
+  auto cost            = model.get_objective_coefficients();
+  auto lb              = model.get_variable_lower_bounds();
+  auto ub              = model.get_variable_upper_bounds();
+  const int x          = static_cast<int>(cost.size());
+  indices.insert(indices.end(), {x, x + 1, x, x + 1});
+  values.insert(values.end(), {1, 1, 1, 2});
+  offsets.push_back(offsets.back() + 2);
+  offsets.push_back(offsets.back() + 2);
+  row_lb.insert(row_lb.end(), {3, -inf});
+  row_ub.insert(row_ub.end(), {inf, 2});
+  cost.insert(cost.end(), {1, 1});
+  lb.insert(lb.end(), {0, 0});
+  ub.insert(ub.end(), {inf, inf});
+  model.set_csr_constraint_matrix(values, indices, offsets);
+  model.set_constraint_lower_bounds(row_lb);
+  model.set_constraint_upper_bounds(row_ub);
+  model.set_objective_coefficients(cost);
+  model.set_variable_lower_bounds(lb);
+  model.set_variable_upper_bounds(ub);
+  return model;
+}
+
+// The solve of the original LP can end without an answer. That does not contradict presolve, so
+// "infeasible" stays the answer, confirmed by a second method or, at a limit, not confirmed.
+TEST(pslp_presolve, a_check_without_an_answer_keeps_infeasible)
+{
+  const raft::handle_t handle{};
+  const auto model = make_infeasible_block_lp(400);
+  for (const bool row_types : {false, true}) {
+    for (const int iteration_limit : {std::numeric_limits<int>::max(), 1}) {
+      auto settings            = pdlp_solver_settings_t<int, double>{};
+      settings.method          = method_t::Barrier;
+      settings.iteration_limit = iteration_limit;
+      const auto lp            = row_types ? with_row_types(model) : model;
+      if (iteration_limit == 1) {
+        // Neither of the two methods has an answer at this limit
+        for (const auto method : {method_t::Barrier, method_t::DualSimplex}) {
+          settings.presolver = presolver_t::None;
+          settings.method    = method;
+          EXPECT_NE((int)solve_lp(&handle, lp, settings).get_termination_status(),
+                    CUOPT_TERMINATION_STATUS_INFEASIBLE)
+            << (int)method;
+        }
+        settings.method = method_t::Barrier;
+      }
+      settings.presolver = presolver_t::PSLP;
+      EXPECT_EQ((int)solve_lp(&handle, lp, settings).get_termination_status(),
+                CUOPT_TERMINATION_STATUS_INFEASIBLE)
+        << "limit " << iteration_limit;
+    }
+  }
+}
+
+// A barrier point is not complementary in each column. Papilo reports that as a failed check, and
+// the log then said that the solution violates the constraints.
+TEST(papilo_presolve, no_false_warning_about_violated_constraints)
+{
+  const raft::handle_t handle{};
+  const auto log_file = std::filesystem::path(testing::TempDir()) / "papilo_postsolve_warning.log";
+  auto settings       = pdlp_solver_settings_t<int, double>{};
+  settings.presolver  = presolver_t::Papilo;
+  settings.method     = method_t::Barrier;
+  settings.crossover  = false;
+  settings.log_file   = log_file.string();
+  const auto model    = make_block_lp(400, 0.0);
+  const auto solution = solve_lp(&handle, model, settings);
+  ASSERT_EQ((int)solution.get_termination_status(), CUOPT_TERMINATION_STATUS_OPTIMAL);
+  const auto kkt = original_kkt(model,
+                                host_copy(solution.get_primal_solution(), handle.get_stream()),
+                                host_copy(solution.get_dual_solution(), handle.get_stream()));
+  EXPECT_LE(kkt.primal, 1e-5);
+  std::ifstream file(log_file);
+  const std::string log{std::istreambuf_iterator<char>(file), {}};
+  std::filesystem::remove(log_file);
+  EXPECT_NE(log.find("Papilo"), std::string::npos) << "no log to look at";
+  EXPECT_EQ(log.find("violates constraints"), std::string::npos) << log;
+}
+
+// min 3x + 2y + 3z with x + y + z >= 3.7, y - z >= -5 and 1.3 <= x <= 1.3 + 1e-10: the dual values
+// are (2, 0). Papilo fixes x between its bounds. Its postsolve then moved the reduced cost of x to
+// a row that has nothing to do with it, and that row got an infinite dual value.
+TEST(papilo_presolve, column_with_almost_equal_bounds_keeps_the_dual_values_finite)
+{
+  const raft::handle_t handle{};
+  io::mps_data_model_t<int, double> model;
+  const std::vector<double> values{1, 1, 1, 1, -1};
+  const std::vector<int> indices{0, 1, 2, 1, 2}, offsets{0, 3, 5};
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  model.set_csr_constraint_matrix(values, indices, offsets);
+  model.set_constraint_lower_bounds(std::vector<double>{3.7, -5});
+  model.set_constraint_upper_bounds(std::vector<double>{inf, inf});
+  model.set_objective_coefficients(std::vector<double>{3, 2, 3});
+  model.set_variable_lower_bounds(std::vector<double>{1.3, 0, 0});
+  model.set_variable_upper_bounds(std::vector<double>{1.3 + 1e-10, 10, 10});
+  for (const auto method : {method_t::Barrier, method_t::DualSimplex}) {
+    for (const bool row_types : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "method " << (int)method << " row types " << row_types);
+      auto settings      = pdlp_solver_settings_t<int, double>{};
+      settings.presolver = presolver_t::Papilo;
+      settings.method    = method;
+      auto solution      = solve_lp(&handle, row_types ? with_row_types(model) : model, settings);
+      ASSERT_EQ((int)solution.get_termination_status(), CUOPT_TERMINATION_STATUS_OPTIMAL);
+      const auto dual = host_copy(solution.get_dual_solution(), handle.get_stream());
+      ASSERT_EQ(dual.size(), 2u);
+      EXPECT_NEAR(dual[0], 2, 1e-6);
+      EXPECT_NEAR(dual[1], 0, 1e-6);
+      const auto reduced_costs = host_copy(solution.get_reduced_cost(), handle.get_stream());
+      ASSERT_EQ(reduced_costs.size(), 3u);
+      EXPECT_NEAR(reduced_costs[0], 1, 1e-6);
+    }
+  }
 }
 
 struct crush_test_param {
@@ -1055,6 +1451,9 @@ TEST_P(pslp_crush_warmstart, round_trip)
 
   sort_csr(op_problem);
   mip::third_party_presolve_t<int, double> presolver;
+  // This test is about crushing and warm starting. PSLP's LP fold can remove a whole problem
+  // (e.g. krka), which leaves nothing to warm start, so keep it off here.
+  presolver.set_pslp_lp_fold(false);
   auto result = presolver.apply_presolve_from_op_problem(op_problem,
                                                          problem_category_t::LP,
                                                          presolver_t::PSLP,

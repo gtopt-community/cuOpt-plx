@@ -5,6 +5,8 @@
  */
 /* clang-format on */
 
+#include <mip_heuristics/crossover_settings.hpp>
+#include <mip_heuristics/final_point_check.cuh>
 #include <mip_heuristics/lns/thread_budget.hpp>
 #include "diversity/diversity_manager.cuh"
 #include "local_search/local_search.cuh"
@@ -28,6 +30,7 @@
 #include <mip_heuristics/presolve/conflict_graph/clique_table.cuh>
 #include <mip_heuristics/structural/early_structural.cuh>
 #include <raft/core/cusparse_macros.hpp>
+#include <utilities/device_scalar_init.hpp>
 
 #include <cmath>
 #include <future>
@@ -63,6 +66,15 @@ mip_solver_t<i_t, f_t>::mip_solver_t(const problem_t<i_t, f_t>& op_problem,
 }
 
 template <typename i_t, typename f_t>
+void mip_solver_t<i_t, f_t>::record_branch_and_bound_result(mip_status_t status, bool has_incumbent)
+{
+  if (context.settings.determinism_mode == CUOPT_MODE_OPPORTUNISTIC &&
+      status == mip_status_t::OPTIMAL && has_incumbent) {
+    context.branch_and_bound_has_optimal_solution.store(true);
+  }
+}
+
+template <typename i_t, typename f_t>
 struct branch_and_bound_solution_helper_t {
   branch_and_bound_solution_helper_t(diversity_manager_t<i_t, f_t>* dm,
                                      simplex_solver_settings_t<i_t, f_t>& settings)
@@ -87,7 +99,7 @@ struct branch_and_bound_solution_helper_t {
 
 // Extract probing cache into CPU-only CSR struct for implied bounds cuts
 template <typename i_t, typename f_t>
-void extract_probing_implied_bounds(const problem_t<i_t, f_t>& op_problem,
+void extract_probing_implied_bounds(const std::vector<i_t>& reverse_original_ids,
                                     const user_problem_t<i_t, f_t>& branch_and_bound_problem,
                                     const probing_cache_t<i_t, f_t>& probing_cache,
                                     mip::probing_implied_bound_t<i_t, f_t>& probing_implied_bound)
@@ -99,7 +111,7 @@ void extract_probing_implied_bounds(const problem_t<i_t, f_t>& op_problem,
 
   // First pass: count entries per binary variable
   // Probing cache indices are in pre-trivial-presolve space; remap to post-presolve (B&B) space
-  auto& rev_ids = op_problem.reverse_original_ids;
+  auto& rev_ids = reverse_original_ids;
   i_t rev_size  = static_cast<i_t>(rev_ids.size());
   auto remap    = [&](i_t raw_idx) -> i_t {
     if (rev_size == 0) return raw_idx;
@@ -114,22 +126,26 @@ void extract_probing_implied_bounds(const problem_t<i_t, f_t>& op_problem,
            b_lb <= branch_and_bound_problem.upper[i] + 1e-6;
   };
   for (auto& [var_idx, entries] : pc) {
-    if (entries[0].val_interval.interval_type != interval_type_t::EQUALS) { continue; }
     i_t j = remap(var_idx);
     if (j < 0 || j >= num_cols) { continue; }
     if (!is_bb_binary(j)) { continue; }
 
-    for (auto& [imp_var, bound] : entries[0].var_to_cached_bound_map) {
-      i_t i = remap(imp_var);
-      if (i < 0 || i >= num_cols) { continue; }
-      if (!bb_bounds_consistent(i, bound.lb, bound.ub)) { continue; }
-      probing_implied_bound.zero_offsets[j + 1]++;
-    }
-    for (auto& [imp_var, bound] : entries[1].var_to_cached_bound_map) {
-      i_t i = remap(imp_var);
-      if (i < 0 || i >= num_cols) { continue; }
-      if (!bb_bounds_consistent(i, bound.lb, bound.ub)) { continue; }
-      probing_implied_bound.one_offsets[j + 1]++;
+    // The probed interval, not the slot, decides the value of x_j it covers: {0} or (-inf, 0] for
+    // x_j = 0, {1} or [1, inf) for x_j = 1.
+    for (auto& entry : entries) {
+      if (entry.var_to_cached_bound_map.empty()) { continue; }
+      const auto& probe = entry.val_interval;
+      const bool zero   = probe.interval_type != interval_type_t::GEQ && probe.val == 0;
+      const bool one    = probe.interval_type != interval_type_t::LEQ && probe.val == 1;
+      if (!zero && !one) { continue; }
+      auto& offsets = zero ? probing_implied_bound.zero_offsets : probing_implied_bound.one_offsets;
+
+      for (auto& [imp_var, bound] : entry.var_to_cached_bound_map) {
+        i_t i = remap(imp_var);
+        if (i < 0 || i >= num_cols) { continue; }
+        if (!bb_bounds_consistent(i, bound.lb, bound.ub)) { continue; }
+        offsets[j + 1]++;
+      }
     }
   }
 
@@ -154,28 +170,33 @@ void extract_probing_implied_bounds(const problem_t<i_t, f_t>& op_problem,
   std::vector<i_t> one_cursor(probing_implied_bound.one_offsets);
 
   for (auto& [var_idx, entries] : pc) {
-    if (entries[0].val_interval.interval_type != interval_type_t::EQUALS) { continue; }
     i_t j = remap(var_idx);
     if (j < 0 || j >= num_cols) { continue; }
     if (!is_bb_binary(j)) { continue; }
 
-    for (auto& [imp_var, bound] : entries[0].var_to_cached_bound_map) {
-      i_t i = remap(imp_var);
-      if (i < 0 || i >= num_cols) { continue; }
-      if (!bb_bounds_consistent(i, bound.lb, bound.ub)) { continue; }
-      i_t p                                     = zero_cursor[j]++;
-      probing_implied_bound.zero_variables[p]   = i;
-      probing_implied_bound.zero_lower_bound[p] = bound.lb;
-      probing_implied_bound.zero_upper_bound[p] = bound.ub;
-    }
-    for (auto& [imp_var, bound] : entries[1].var_to_cached_bound_map) {
-      i_t i = remap(imp_var);
-      if (i < 0 || i >= num_cols) { continue; }
-      if (!bb_bounds_consistent(i, bound.lb, bound.ub)) { continue; }
-      i_t p                                    = one_cursor[j]++;
-      probing_implied_bound.one_variables[p]   = i;
-      probing_implied_bound.one_lower_bound[p] = bound.lb;
-      probing_implied_bound.one_upper_bound[p] = bound.ub;
+    for (auto& entry : entries) {
+      if (entry.var_to_cached_bound_map.empty()) { continue; }
+      const auto& probe = entry.val_interval;
+      const bool zero   = probe.interval_type != interval_type_t::GEQ && probe.val == 0;
+      const bool one    = probe.interval_type != interval_type_t::LEQ && probe.val == 1;
+      if (!zero && !one) { continue; }
+      auto& cursor = zero ? zero_cursor : one_cursor;
+      auto& variables =
+        zero ? probing_implied_bound.zero_variables : probing_implied_bound.one_variables;
+      auto& lower =
+        zero ? probing_implied_bound.zero_lower_bound : probing_implied_bound.one_lower_bound;
+      auto& upper =
+        zero ? probing_implied_bound.zero_upper_bound : probing_implied_bound.one_upper_bound;
+
+      for (auto& [imp_var, bound] : entry.var_to_cached_bound_map) {
+        i_t i = remap(imp_var);
+        if (i < 0 || i >= num_cols) { continue; }
+        if (!bb_bounds_consistent(i, bound.lb, bound.ub)) { continue; }
+        i_t p        = cursor[j]++;
+        variables[p] = i;
+        lower[p]     = bound.lb;
+        upper[p]     = bound.ub;
+      }
     }
   }
 
@@ -183,39 +204,8 @@ void extract_probing_implied_bounds(const problem_t<i_t, f_t>& op_problem,
 }
 
 template <typename i_t, typename f_t>
-solution_t<i_t, f_t> mip_solver_t<i_t, f_t>::run_solver()
+void mip_solver_t<i_t, f_t>::stop_early_heuristics()
 {
-  solution_t<i_t, f_t> sol(*context.problem_ptr);
-
-  //  we need to keep original problem const
-  cuopt_assert(context.problem_ptr != nullptr, "invalid problem pointer");
-  context.problem_ptr->tolerances = context.settings.get_tolerances();
-  cuopt_expects(context.problem_ptr->preprocess_called,
-                error_type_t::RuntimeError,
-                "preprocess_problem should be called before running the solver");
-
-  diversity_manager_t<i_t, f_t> dm(context);
-  if (context.problem_ptr->empty) {
-    CUOPT_LOG_INFO("Problem fully reduced in presolve");
-    sol.set_problem_fully_reduced();
-    context.solution_publication.publish_if_better(
-      context.problem_ptr, sol.get_host_assignment(), sol.get_objective());
-    context.problem_ptr->post_process_solution(sol);
-    return sol;
-  }
-
-  dm.timer                = timer_;
-  const bool run_presolve = context.settings.presolver != presolver_t::None;
-  // cuOpt presolve no longer gets a share of the solve. Its cost is bounded by the probing work
-  // ceiling in presolve_budget_policy.hpp, so this is only the end of the solve.
-  const f_t presolve_time_limit = context.settings.determinism_mode == CUOPT_MODE_DETERMINISTIC
-                                    ? std::numeric_limits<f_t>::infinity()
-                                    : timer_.remaining_time();
-  if (std::isfinite(presolve_time_limit))
-    CUOPT_LOG_DEBUG("Presolve time limit: %g", presolve_time_limit);
-  bool presolve_success = run_presolve ? dm.run_presolve(presolve_time_limit, timer_) : true;
-
-  // Stop early CPUFJ after cuopt presolve (probing cache) but before main solve
   if (context.early_cpufj_ptr) { context.early_cpufj_ptr->request_stop(); }
   if (context.early_structural_ptr) { context.early_structural_ptr->request_stop(); }
   if (context.early_cpufj_ptr) {
@@ -236,9 +226,76 @@ solution_t<i_t, f_t> mip_solver_t<i_t, f_t>::run_solver()
     }
   }
 
+  auto& incumbents = context.papilo_model_incumbents;
+  if (incumbents.empty()) { return; }
+  const auto& presolve_data = context.problem_ptr->presolve_data;
+  auto accepted             = accepted_incumbents(
+    incumbents,
+    [&presolve_data](const std::vector<f_t>& assignment) {
+      std::vector<f_t> user_assignment;
+      presolve_data.papilo_uncrush_assignment(assignment, user_assignment);
+      return user_assignment;
+    },
+    presolve_data.original_point_is_accepted,
+    context.handle_ptr->get_stream());
+  incumbents.clear();
+  // Without one, the bound and the point of the heuristics on the original problem stay
+  if (accepted.empty()) { return; }
+  context.initial_upper_bound          = accepted.back().user_obj;
+  context.initial_incumbent_assignment = accepted.back().assignment;
+  for (auto& incumbent : accepted) {
+    context.papilo_model_user_incumbents.push_back(std::move(incumbent.assignment));
+  }
+}
+
+template <typename i_t, typename f_t>
+solution_t<i_t, f_t> mip_solver_t<i_t, f_t>::run_solver()
+{
+  //  we need to keep original problem const
+  cuopt_assert(context.problem_ptr != nullptr, "invalid problem pointer");
+  context.problem_ptr->tolerances = context.settings.get_tolerances();
+  cuopt_expects(context.problem_ptr->preprocess_called,
+                error_type_t::RuntimeError,
+                "preprocess_problem should be called before running the solver");
+
+  diversity_manager_t<i_t, f_t> dm(context);
+  if (context.problem_ptr->empty) {
+    CUOPT_LOG_INFO("Problem fully reduced in presolve");
+    stop_early_heuristics();
+    solution_t<i_t, f_t> sol(*context.problem_ptr);
+    sol.set_problem_fully_reduced();
+    context.solution_publication.publish_if_better(
+      context.problem_ptr, sol.get_host_assignment(), sol.get_objective());
+    context.problem_ptr->post_process_solution(sol);
+    return sol;
+  }
+
+  dm.timer                = timer_;
+  const bool run_presolve = context.settings.presolver != presolver_t::None;
+  // cuOpt presolve no longer gets a share of the solve. Its cost is bounded by the probing work
+  // ceiling in presolve_budget_policy.hpp, so this is only the end of the solve.
+  const f_t presolve_time_limit = context.settings.determinism_mode == CUOPT_MODE_DETERMINISTIC
+                                    ? std::numeric_limits<f_t>::infinity()
+                                    : timer_.remaining_time();
+  if (std::isfinite(presolve_time_limit))
+    CUOPT_LOG_DEBUG("Presolve time limit: %g", presolve_time_limit);
+  bool presolve_success = run_presolve ? dm.run_presolve(presolve_time_limit, timer_) : true;
+
+  // Stop early CPUFJ after cuopt presolve (probing cache) but before main solve
+  stop_early_heuristics();
+
+  // Presolve can change the assignment size, including reducing it to zero.
+  solution_t<i_t, f_t> sol(*context.problem_ptr);
   if (!presolve_success) {
     CUOPT_LOG_INFO("Problem proven infeasible in presolve");
     sol.set_problem_fully_reduced();
+    context.problem_ptr->post_process_solution(sol);
+    return sol;
+  }
+
+  if (!std::isfinite(context.problem_ptr->presolve_data.objective_offset)) {
+    CUOPT_LOG_INFO("Presolve: a column that is in no row improves the objective without limit");
+    sol.set_relaxation_unbounded();
     context.problem_ptr->post_process_solution(sol);
     return sol;
   }
@@ -262,25 +319,27 @@ solution_t<i_t, f_t> mip_solver_t<i_t, f_t>::run_solver()
   // if the problem was reduced to a LP: run concurrent LP
   if (run_presolve && context.problem_ptr->n_integer_vars == 0) {
     CUOPT_LOG_INFO("Problem reduced to a LP, running concurrent LP");
-    pdlp_solver_settings_t<i_t, f_t> settings{};
-    settings.time_limit          = timer_.remaining_time();
-    auto lp_timer                = timer_t(settings.time_limit);
-    settings.method              = method_t::Concurrent;
-    settings.large_nnz_threshold = context.settings.large_nnz_threshold;
-    settings.presolver           = presolver_t::None;
+    pdlp_solver_settings_t<i_t, f_t> settings = reduced_lp_settings(context.settings);
+    settings.time_limit                       = timer_.remaining_time();
+    auto lp_timer                             = timer_t(settings.time_limit);
 
     auto opt_sol = solve_lp_with_method<i_t, f_t>(*context.problem_ptr, settings, lp_timer);
 
     sol.copy_new_assignment(
       host_copy(opt_sol.get_primal_solution(), context.problem_ptr->handle_ptr->get_stream()));
     if (opt_sol.get_termination_status() == pdlp_termination_status_t::Optimal ||
-        opt_sol.get_termination_status() == pdlp_termination_status_t::PrimalInfeasible ||
-        opt_sol.get_termination_status() == pdlp_termination_status_t::DualInfeasible) {
+        opt_sol.get_termination_status() == pdlp_termination_status_t::PrimalInfeasible) {
       sol.set_problem_fully_reduced();
     }
+    if (opt_sol.get_termination_status() == pdlp_termination_status_t::DualInfeasible ||
+        opt_sol.get_termination_status() == pdlp_termination_status_t::UnboundedOrInfeasible) {
+      sol.set_relaxation_unbounded();
+    }
     if (opt_sol.get_termination_status() == pdlp_termination_status_t::Optimal) {
+      sol.compute_objective();
       context.solution_publication.publish_if_better(
         context.problem_ptr, sol.get_host_assignment(), sol.get_objective());
+      context.stats.set_solution_bound(sol.get_user_objective());
     }
     context.problem_ptr->post_process_solution(sol);
     return sol;
@@ -346,7 +405,7 @@ solution_t<i_t, f_t> mip_solver_t<i_t, f_t>::run_solver()
     // Resize the solution now that we know the number of columns/variables
     branch_and_bound_solution.resize(branch_and_bound_problem.num_cols);
 
-    extract_probing_implied_bounds(op_problem_,
+    extract_probing_implied_bounds(op_problem_.reverse_original_ids,
                                    branch_and_bound_problem,
                                    dm.ls.constraint_prop.bounds_update.probing_cache,
                                    probing_implied_bound);
@@ -356,6 +415,7 @@ solution_t<i_t, f_t> mip_solver_t<i_t, f_t>::run_solver()
     branch_and_bound_settings.node_limit           = context.settings.node_limit;
     branch_and_bound_settings.num_threads          = std::max(num_threads - 1 - lns_threads, 1);
     branch_and_bound_settings.print_presolve_stats = false;
+    copy_crossover_settings(context.settings, branch_and_bound_settings);
     branch_and_bound_settings.absolute_mip_gap_tol = context.settings.tolerances.absolute_mip_gap;
     branch_and_bound_settings.relative_mip_gap_tol = context.settings.tolerances.relative_mip_gap;
     branch_and_bound_settings.integer_tol = context.settings.tolerances.integrality_tolerance;
@@ -393,6 +453,10 @@ solution_t<i_t, f_t> mip_solver_t<i_t, f_t>::run_solver()
       context.settings.strong_branching_simplex_iteration_limit < 0
         ? 200
         : context.settings.strong_branching_simplex_iteration_limit;
+    branch_and_bound_settings.strong_branching_total_iteration_limit =
+      context.settings.strong_branching_total_iteration_limit;
+    branch_and_bound_settings.reliability_branching_iteration_limit =
+      context.settings.reliability_branching_iteration_limit;
 
     branch_and_bound_settings.reduced_cost_strengthening =
       context.settings.reduced_cost_strengthening == -1
@@ -519,6 +583,15 @@ solution_t<i_t, f_t> mip_solver_t<i_t, f_t>::run_solver()
 #pragma omp task default(shared) priority(CUOPT_CRITICAL_TASK_PRIORITY)
       {
         branch_and_bound_status = branch_and_bound->solve(branch_and_bound_solution);
+        record_branch_and_bound_result(branch_and_bound_status,
+                                       branch_and_bound->has_solver_space_incumbent());
+        dm.root_barrier_halt = 1;  // nobody needs the root LP any more
+        // There is no solution to look for: the heuristics must not use up the time limit
+        if (branch_and_bound_status == mip::mip_status_t::INFEASIBLE ||
+            branch_and_bound_status == mip::mip_status_t::UNBOUNDED) {
+          dm.global_concurrent_halt = 1;
+          dm.population.preempt_heuristic_solver();
+        }
       }
     }
 
@@ -553,19 +626,28 @@ solution_t<i_t, f_t> mip_solver_t<i_t, f_t>::run_solver()
   }
 
   if (!context.settings.heuristics_only) {
-    if (branch_and_bound_solution.lower_bound > -std::numeric_limits<f_t>::infinity()) {
+    // A feasible point and a proof that there is none contradict each other: claim neither
+    const bool contradiction =
+      branch_and_bound_status == mip::mip_status_t::INFEASIBLE && sol.get_feasible();
+    if (contradiction) {
+      CUOPT_LOG_INFO(
+        "Branch and bound found no solution, but the heuristics did: no bound is known");
+    }
+    if (!contradiction &&
+        branch_and_bound_solution.lower_bound > -std::numeric_limits<f_t>::infinity()) {
       context.stats.set_solution_bound(
         context.problem_ptr->get_user_obj_from_solver_obj(branch_and_bound_solution.lower_bound));
     }
-    if (branch_and_bound_status == mip::mip_status_t::INFEASIBLE) {
+    if (branch_and_bound_status == mip::mip_status_t::INFEASIBLE && !contradiction) {
       sol.set_problem_fully_reduced();
     }
+    if (branch_and_bound_status == mip::mip_status_t::UNBOUNDED) { sol.set_relaxation_unbounded(); }
     context.stats.num_nodes              = branch_and_bound_solution.nodes_explored;
     context.stats.num_simplex_iterations = branch_and_bound_solution.simplex_iterations;
   }
   sol.compute_feasibility();
 
-  rmm::device_scalar<i_t> is_feasible(sol.handle_ptr->get_stream());
+  rmm::device_scalar<i_t> is_feasible(one_v<i_t>, sol.handle_ptr->get_stream());
   sol.test_variable_bounds(true, is_feasible.data());
   // test_variable_bounds clears is_feasible if the test is failed
   if (!is_feasible.value(sol.handle_ptr->get_stream())) {
@@ -583,10 +665,18 @@ solution_t<i_t, f_t> mip_solver_t<i_t, f_t>::run_solver()
 // Original feasibility jump has only double
 #if MIP_INSTANTIATE_FLOAT
 template class mip_solver_t<int, float>;
+template void extract_probing_implied_bounds<int, float>(const std::vector<int>&,
+                                                         const user_problem_t<int, float>&,
+                                                         const probing_cache_t<int, float>&,
+                                                         probing_implied_bound_t<int, float>&);
 #endif
 
 #if MIP_INSTANTIATE_DOUBLE
 template class mip_solver_t<int, double>;
+template void extract_probing_implied_bounds<int, double>(const std::vector<int>&,
+                                                          const user_problem_t<int, double>&,
+                                                          const probing_cache_t<int, double>&,
+                                                          probing_implied_bound_t<int, double>&);
 #endif
 
 }  // namespace cuopt::mathematical_optimization::mip

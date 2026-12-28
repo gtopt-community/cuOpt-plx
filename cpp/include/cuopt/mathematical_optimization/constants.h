@@ -51,16 +51,27 @@
 #define CUOPT_POSTSOLVE_INFO                        "postsolve_info"
 #define CUOPT_BARRIER_PRESOLVE_BOUND_FREE_VARIABLES "barrier_presolve_bound_free_variables"
 #define CUOPT_BARRIER_ITERATIVE_REFINEMENT          "barrier_iterative_refinement"
+#define CUOPT_BARRIER_INFEASIBILITY_DETECTION       "barrier_infeasibility_detection"
 #define CUOPT_BARRIER_ADAPTIVE_REGULARIZATION       "barrier_adaptive_regularization"
 #define CUOPT_BARRIER_PRIMAL_REGULARIZATION         "barrier_primal_regularization"
 #define CUOPT_BARRIER_DUAL_REGULARIZATION           "barrier_dual_regularization"
+#define CUOPT_BARRIER_ADAT_DIAGONAL_SHIFT           "barrier_adat_diagonal_shift"
 #define CUOPT_BARRIER_STEP_SCALE                    "barrier_step_scale"
+#define CUOPT_BARRIER_FEASIBILITY_TOLERANCE         "barrier_feasibility_tolerance"
+#define CUOPT_BARRIER_COMPLEMENTARITY_TOLERANCE     "barrier_complementarity_tolerance"
+#define CUOPT_BARRIER_OBJECTIVE_GAP_TOLERANCE       "barrier_objective_gap_tolerance"
 #define CUOPT_ELIMINATE_DENSE_COLUMNS               "eliminate_dense_columns"
 #define CUOPT_CUDSS_DETERMINISTIC                   "cudss_deterministic"
 #define CUOPT_PRESOLVE                              "presolve"
 #define CUOPT_DUAL_SIMPLEX_INITIAL_PERTURBATION     "dual_simplex_initial_perturbation"
 #define CUOPT_DUAL_SIMPLEX_REMOVE_PERTURBATION      "dual_simplex_remove_perturbation"
 #define CUOPT_PRIMAL_SIMPLEX_PRICING                "primal_simplex_pricing"
+#define CUOPT_SIMPLEX_FACTOR_BACKEND                "simplex_factor_backend"
+#define CUOPT_SIMPLEX_GTLU_ROUNDOFF_DROP            "simplex_gtlu_roundoff_drop"
+#define CUOPT_CROSSOVER_CLEANUP                     "crossover_cleanup"
+#define CUOPT_CROSSOVER_BACKEND                     "crossover_backend"
+#define CUOPT_CROSSOVER_HIGHS_CLEANUP               "crossover_highs_cleanup"
+#define CUOPT_CROSSOVER_HIGHS_LIBRARY               "crossover_highs_library"
 #define CUOPT_MIP_PROBING                           "mip_probing"
 #define CUOPT_DUAL_POSTSOLVE                        "dual_postsolve"
 #define CUOPT_SEQUENCE_SOLVE                        "sequence_solve"
@@ -98,6 +109,10 @@
 #define CUOPT_MIP_BATCH_PDLP_RELIABILITY_BRANCHING  "mip_batch_pdlp_reliability_branching"
 #define CUOPT_MIP_STRONG_BRANCHING_SIMPLEX_ITERATION_LIMIT \
   "mip_strong_branching_simplex_iteration_limit"
+#define CUOPT_MIP_STRONG_BRANCHING_TOTAL_ITERATION_LIMIT \
+  "mip_strong_branching_total_iteration_limit"
+#define CUOPT_MIP_RELIABILITY_BRANCHING_ITERATION_LIMIT \
+  "mip_reliability_branching_iteration_limit"
 
 #define CUOPT_SOLUTION_FILE             "solution_file"
 #define CUOPT_NUM_CPU_THREADS           "num_cpu_threads"
@@ -112,6 +127,8 @@
 #define CUOPT_MIP_HYPER_HEURISTIC_POPULATION_SIZE     "mip_hyper_heuristic_population_size"
 #define CUOPT_MIP_HYPER_HEURISTIC_NUM_CPUFJ_THREADS   "mip_hyper_heuristic_num_cpufj_threads"
 #define CUOPT_MIP_HYPER_HEURISTIC_PRESOLVE_MAX_ROUNDS "mip_hyper_heuristic_presolve_max_rounds"
+#define CUOPT_MIP_HYPER_HEURISTIC_ROOT_BOUNDS_MAX_ROUNDS \
+  "mip_hyper_heuristic_root_bounds_max_rounds"
 #define CUOPT_MIP_HYPER_HEURISTIC_PAPILO_PROBING_MAX_BADGESIZE \
   "mip_hyper_heuristic_papilo_probing_max_badgesize"
 #define CUOPT_MIP_HYPER_HEURISTIC_ROOT_LP_TIME_RATIO  "mip_hyper_heuristic_root_lp_time_ratio"
@@ -158,6 +175,7 @@
 #define CUOPT_MIP_HYPER_SUBMIP_ITERATION_LIMIT_RATIO  "mip_hyper_submip_iteration_limit_ratio"
 #define CUOPT_MIP_HYPER_SUBMIP_ROUND_CLOSE_RATIO      "mip_hyper_submip_round_close_ratio"
 #define CUOPT_MIP_HYPER_SUBMIP_ENABLE_CPUFJ           "mip_hyper_submip_enable_cpufj"
+#define CUOPT_MIP_HYPER_CPUFJ_LP_RELAXATION           "mip_hyper_cpufj_lp_relaxation"
 
 /* @brief Block bounded-variable-elimination step of cuOpt's internal MIP presolve */
 #define CUOPT_MIP_HYPER_BLOCK_BVE "mip_hyper_block_bve"
@@ -171,6 +189,8 @@
 
 /* @brief Barrier scaling hyper-parameter: CPU/GPU Ruiz crossover */
 #define CUOPT_BARRIER_HYPER_GPU_RUIZ_NNZ_THRESHOLD "barrier_hyper_gpu_ruiz_nnz_threshold"
+#define CUOPT_BARRIER_HYPER_REMOVE_FIXED_VARIABLES "barrier_hyper_remove_fixed_variables"
+#define CUOPT_BARRIER_HYPER_PRIMAL_PROXIMAL        "barrier_hyper_primal_proximal"
 
 /* @brief PDLP scaling hyper-parameter: Curtis-Reid prescaling toggle */
 #define CUOPT_PDLP_HYPER_ENABLE_CURTIS_REID_SCALING "pdlp_hyper_enable_curtis_reid_scaling"
@@ -201,6 +221,7 @@
 #define CUOPT_TERMINATION_STATUS_CONCURRENT_LIMIT        9
 #define CUOPT_TERMINATION_STATUS_WORK_LIMIT              10
 #define CUOPT_TERMINATION_STATUS_UNBOUNDED_OR_INFEASIBLE 11
+#define CUOPT_TERMINATION_STATUS_INTERRUPTED             12
 
 /* @brief The objective sense constants */
 #define CUOPT_MINIMIZE 1
@@ -334,5 +355,21 @@
 #define CUOPT_SOLUTION_ATTR_MIP_MAX_CONSTRAINT_VIOLATION     308
 #define CUOPT_SOLUTION_ATTR_MIP_MAX_INT_VIOLATION            309
 #define CUOPT_SOLUTION_ATTR_MIP_MAX_VARIABLE_BOUND_VIOLATION 310
+/* Int: which tolerances the returned LP point meets (CUOPT_LP_STOPPING_CRITERION_*). The barrier
+ * returns CUOPT_TERMINATION_STATUS_OPTIMAL also for a point that only meets its relaxed
+ * tolerances; this attribute tells the two apart. */
+#define CUOPT_SOLUTION_ATTR_LP_STOPPING_CRITERION 311
+/* Float: relative gap between the primal and dual objectives of the returned LP point, as the
+ * solver judged it. CUOPT_INVALID_ARGUMENT when it was not measured (a simplex or crossover
+ * vertex, a solve without a solution, a remote solve). CUOPT_SOLUTION_ATTR_LP_GAP is the absolute
+ * gap between the two objectives of the solution, and 0 for a vertex. */
+#define CUOPT_SOLUTION_ATTR_LP_RELATIVE_OBJECTIVE_GAP 312
+
+/* @brief Values of CUOPT_SOLUTION_ATTR_LP_STOPPING_CRITERION */
+#define CUOPT_LP_STOPPING_CRITERION_NOT_REPORTED 0 /* no solution, or a remote solve */
+#define CUOPT_LP_STOPPING_CRITERION_REQUESTED    1 /* the tolerances of the settings */
+#define CUOPT_LP_STOPPING_CRITERION_DEFAULT      2 /* barrier: its default precision only */
+#define CUOPT_LP_STOPPING_CRITERION_RELAXED      3 /* barrier: its relaxed tolerances only */
+#define CUOPT_LP_STOPPING_CRITERION_VERTEX       4 /* optimal basis (simplex or crossover) */
 
 #endif  // CUOPT_CONSTANTS_H

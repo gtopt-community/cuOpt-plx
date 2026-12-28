@@ -25,7 +25,7 @@
         },
         "absolute_dual_tolerance": {
           "type": "number",
-          "description": "Absolute term in PDLP's dual feasibility check: dual_feasibility < absolute_dual_tolerance + relative_dual_tolerance * l2_norm(c). Default: 1e-4."
+          "description": "Absolute term in PDLP's dual feasibility check: dual_feasibility < absolute_dual_tolerance + relative_dual_tolerance * l2_norm(c). A value below 1e-6 also tightens the reduced cost tolerance of the simplex methods and the crossover (1e-6), down to 1e-10. Default: 1e-4."
         },
         "relative_dual_tolerance": {
           "type": "number",
@@ -272,6 +272,16 @@
           "description": "Maximum simplex iterations per candidate during strong branching. Lowering it speeds up strong branching at the cost of less accurate candidate evaluations. Default: -1 (automatic).",
           "x-parameter-name": "mip_strong_branching_simplex_iteration_limit"
         },
+        "strong_branching_total_iteration_limit": {
+          "type": "integer",
+          "description": "Maximum simplex iterations of all strong branching LPs at the root together. The variables with the best single-pivot estimates get their LPs first; the ones left keep their estimate. It does not apply to the trial LPs in the tree. -1 sets no limit. Default: -1 (no limit).",
+          "x-parameter-name": "mip_strong_branching_total_iteration_limit"
+        },
+        "reliability_branching_iteration_limit": {
+          "type": "integer",
+          "description": "Maximum simplex iterations of the trial LPs of reliability branching in the tree, plus half of the iterations of the node LPs. The iterations of the root LP do not count. Default: -1 (automatic).",
+          "x-parameter-name": "mip_reliability_branching_iteration_limit"
+        },
         "max_cut_passes": {
           "type": "integer",
           "description": "Maximum number of cut passes to run. 0 disables cuts entirely; larger values perform more passes. Default: 10.",
@@ -359,12 +369,12 @@
         },
         "root_lp_time_ratio": {
           "type": "number",
-          "description": "Fraction of the total time budget given to the root LP. Default: 0.1.",
+          "description": "Fraction of the time left that the heuristics wait for the root LP. Default: 0.1.",
           "x-parameter-name": "mip_hyper_heuristic_root_lp_time_ratio"
         },
         "root_lp_max_time": {
           "type": "number",
-          "description": "Hard cap in seconds on the root LP solve. Default: 15.0.",
+          "description": "Time in seconds that the heuristics wait for a root LP by PDLP, or by barrier on another GPU; -1 waits until such a barrier ends, -2 derives it from the number of nonzeros. They always wait for the end of a barrier on their own GPU. Default: -1.0.",
           "x-parameter-name": "mip_hyper_heuristic_root_lp_max_time"
         },
         "rins_time_limit": {
@@ -431,6 +441,11 @@
           "type": "integer",
           "description": "Ceiling on Papilo's probing.minbadgesize. Default: -1 (no override).",
           "x-parameter-name": "mip_hyper_heuristic_papilo_probing_max_badgesize"
+        },
+        "root_bounds_max_rounds": {
+          "type": "integer",
+          "description": "Rounds of bounds propagation on the whole problem in cuOpt's presolve. -1 removes the cap: only a time limit of 60 s is left. Default: 200.",
+          "x-parameter-name": "mip_hyper_heuristic_root_bounds_max_rounds"
         }
       },
       "additionalProperties": false

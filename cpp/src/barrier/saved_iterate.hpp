@@ -19,25 +19,31 @@ struct iterate_residuals_t {
   f_t objective_gap;
 };
 
+// Whether every residual is finite and below its tolerance
+template <typename f_t>
+bool is_within_tolerances(const iterate_residuals_t<f_t>& current,
+                          const iterate_residuals_t<f_t>& tolerance,
+                          bool check_objective_gap)
+{
+  const auto satisfies_tolerance = [](f_t residual, f_t tolerance) {
+    return std::isfinite(residual) && std::isfinite(tolerance) && tolerance > 0 &&
+           residual < tolerance;
+  };
+  return satisfies_tolerance(current.primal, tolerance.primal) &&
+         satisfies_tolerance(current.dual, tolerance.dual) &&
+         satisfies_tolerance(current.complementarity, tolerance.complementarity) &&
+         (!check_objective_gap ||
+          satisfies_tolerance(current.objective_gap, tolerance.objective_gap));
+}
+
 template <typename f_t>
 bool should_save_iterate(const iterate_residuals_t<f_t>& current,
                          const iterate_residuals_t<f_t>& saved,
                          const iterate_residuals_t<f_t>& tolerance,
                          bool check_objective_gap)
 {
-  const auto satisfies_tolerance = [](f_t residual, f_t tolerance) {
-    return std::isfinite(residual) && std::isfinite(tolerance) && tolerance > 0 &&
-           residual < tolerance;
-  };
-
   // Only consider candidates that satisfy every enabled relaxed tolerance.
-  if (!satisfies_tolerance(current.primal, tolerance.primal) ||
-      !satisfies_tolerance(current.dual, tolerance.dual) ||
-      !satisfies_tolerance(current.complementarity, tolerance.complementarity) ||
-      (check_objective_gap &&
-       !satisfies_tolerance(current.objective_gap, tolerance.objective_gap))) {
-    return false;
-  }
+  if (!is_within_tolerances(current, tolerance, check_objective_gap)) { return false; }
 
   // Rank eligible candidates by their worst residual.
   f_t current_merit = std::max({current.primal, current.dual, current.complementarity});

@@ -26,6 +26,7 @@
 
 #include <math_optimization/types.hpp>
 
+#include <utilities/background_build.hpp>
 #include <utilities/macros.cuh>
 #include <utilities/omp_helpers.hpp>
 #include <utilities/producer_sync.hpp>
@@ -51,7 +52,7 @@ namespace cuopt::mathematical_optimization::mip {
 
 enum class mip_status_t {
   OPTIMAL         = 0,  // The optimal integer solution was found
-  UNBOUNDED       = 1,  // The problem is unbounded
+  UNBOUNDED       = 1,  // The LP relaxation has no finite optimum: unbounded, if it is feasible
   INFEASIBLE      = 2,  // The problem is infeasible
   TIME_LIMIT      = 3,  // The solver reached a time limit
   NODE_LIMIT      = 4,  // The maximum number of nodes was reached
@@ -148,6 +149,13 @@ class branch_and_bound_t {
     user_bound_callback_ = std::move(callback);
   }
 
+  // No root solution will come from PDLP or barrier: stop waiting for it and use the
+  // dual simplex, which keeps running
+  void set_root_relaxation_unavailable()
+  {
+    root_relaxation_unavailable_.store(true, std::memory_order_release);
+  }
+
   void set_concurrent_lp_root_solve(bool enable) { enable_concurrent_lp_root_solve_ = enable; }
 
   // Seed the global upper bound from an external source (e.g., early FJ during presolve).
@@ -159,6 +167,14 @@ class branch_and_bound_t {
 
   f_t get_upper_bound() const { return upper_bound_.load(); }
   bool has_solver_space_incumbent() const { return incumbent_.has_incumbent; }
+
+  // Is there a feasible point of this problem? The upper bound of a sub-MIP can come from its
+  // parent, whose incumbent need not agree with the variables that are fixed here.
+  bool has_known_solution() const
+  {
+    return incumbent_.has_incumbent ||
+           (!settings_.inside_submip && upper_bound_.load() < std::numeric_limits<f_t>::infinity());
+  }
 
   // Repair a low-quality solution from the heuristics.
   bool repair_solution(const std::vector<f_t>& leaf_edge_norms,
@@ -193,7 +209,8 @@ class branch_and_bound_t {
   const simplex::simplex_solver_settings_t<i_t, f_t> settings_;
   const probing_implied_bound_t<i_t, f_t>& probing_implied_bound_;
   std::shared_ptr<mip::clique_table_t<i_t, f_t>> clique_table_;
-  omp_atomic_t<bool> signal_extend_cliques_{false};
+  // Builds clique_table_ in a task beside the root LP
+  std::shared_ptr<background_build_t> clique_build_;
   mip_symmetry_t<i_t, f_t>* symmetry_;
 
   work_limit_context_t work_unit_context_{"B&B"};
@@ -249,6 +266,7 @@ class branch_and_bound_t {
   f_t root_integer_pivot_work_{0.0};
   std::vector<f_t> edge_norms_;
   std::atomic<bool> root_crossover_solution_set_{false};
+  std::atomic<bool> root_relaxation_unavailable_{false};
   omp_atomic_t<f_t> root_lp_current_lower_bound_;
   omp_atomic_t<bool> solving_root_relaxation_{false};
   bool enable_concurrent_lp_root_solve_{false};
@@ -293,6 +311,9 @@ class branch_and_bound_t {
   std::function<void(f_t)> user_bound_callback_;
 
   void print_table_header();
+  bool ties_or_improves_upper_bound(f_t obj) const;
+  bool accept_new_incumbent(f_t obj) const;
+
   void report_heuristic(f_t obj, heuristics_origin_t origin);
   void report(const simplex::lp_problem_t<i_t, f_t>& lp,
               char symbol,

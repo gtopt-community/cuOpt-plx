@@ -11,6 +11,7 @@
 
 #include <cuda/stream>
 #include <raft/core/handle.hpp>
+#include <rmm/device_uvector.hpp>
 
 namespace cuopt::mathematical_optimization::mip {
 
@@ -23,10 +24,14 @@ class mip_scaling_strategy_t {
 
   void scale_problem(bool scale_objective = true);
 
+  // Factor that each row was multiplied by; empty if no row was scaled
+  rmm::device_uvector<f_t>& row_scale() { return row_scale_; }
+
  private:
   raft::handle_t const* handle_ptr_{nullptr};
   cuda::stream_ref stream_view_;
   optimization_problem_type_t& op_problem_scaled_;
+  rmm::device_uvector<f_t> row_scale_;
 };
 
 }  // namespace cuopt::mathematical_optimization::mip

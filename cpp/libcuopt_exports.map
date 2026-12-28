@@ -1,0 +1,30 @@
+/*
+ * Exported dynamic symbols of the cuOpt shared libraries (GNU ld / lld version script).
+ *
+ * libstdc++ declares namespace std with default visibility, so -fvisibility=hidden does not
+ * hide the std:: template instantiations a library makes (std::format, std::vector<...>, ...),
+ * nor the C++ symbols of the statically embedded TBB / KaMinPar. Exported, the dynamic linker
+ * binds them across objects: a host executable built with another libstdc++ / -std exports
+ * its own std::__format::* instantiations, and the library's calls bind to those (ODR clash,
+ * wrong layout, crash in the host's std::format). Made local here, every
+ * reference inside the library binds to its own copy at link time. "*" stays global: the
+ * public C API (cuOpt*), cuopt::, raft:: and rmm:: are unchanged.
+ */
+{
+  global:
+    *;
+  local:
+    _ZSt*;
+    _ZNSt*;
+    _ZNKSt*;
+    _ZNRSt*;
+    _ZNOSt*;
+    _ZNKRSt*;
+    _ZNKOSt*;
+    _ZN3tbb*;
+    _ZNK3tbb*;
+    _ZN8kaminpar*;
+    _ZNK8kaminpar*;
+    _ZN7kassert*;
+    _ZNK7kassert*;
+};
